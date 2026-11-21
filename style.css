@@ -230,6 +230,8 @@ textarea{width:100%;min-height:72px}
 .roadmap h2{margin-top:12px;font-size:1.9rem;letter-spacing:-.04em}
 .roadmap p{font-size:.9rem;color:var(--muted)}
 .roadmap .grid3{gap:36px}
+.resource-list{padding-left:1.2em}
+.resource-list li{margin:.6em 0}
 .site-footer{display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-top:64px;border-top:1px solid var(--line);padding-top:26px;font-size:.8rem}
 @media(min-width:1300px){
   body[data-lesson] main{margin-left:max(280px,calc((100vw - 850px)/2))}
