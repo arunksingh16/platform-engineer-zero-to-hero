@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "1f49dbef-0e1c-410a-8cf1-06ea82116afd",
+  "status": "current",
+  "command": "deliver",
+  "type": "lifecycle",
+  "input": "/home/user/platform-engineer-zero-to-hero/.archify/lifecycle-argocd-sync-20261129-211800/candidate.json",
+  "output": "/home/user/platform-engineer-zero-to-hero/Kubernetes/gitops/diagrams/argocd-sync.html",
+  "specification": {
+    "sha256": "4e4b7d79e6e1ea76fd831498ae2d864de54912a226c0b5f48b6ac046d9591471",
+    "bytes": 4361
+  },
+  "artifact": {
+    "sha256": "7b207f497ad5543a3f411bfc2fc2060763132c48204cc5437125c12bf0f544bf",
+    "bytes": 931983
+  }
+}

@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>1. What GitOps is · GitOps for Kubernetes</title>
+<meta name="description" content="The four OpenGitOps principles, the pull model versus push-based CD, the reconcile loop, and what belongs outside Git.">
+<link rel="stylesheet" href="../../style.css">
+</head>
+<body data-lesson="1">
+<main>
+  <span class="tag">Lesson 1</span>
+  <h1>What GitOps is, and the loop that makes it work</h1>
+  <p class="lead">GitOps is a way of operating systems where the desired state lives in Git and an agent continuously makes the running system match it. On Kubernetes it is the control loop you already know, with Git as the input instead of a person running <code>kubectl apply</code>.</p>
+
+  <div class="goal">
+    <h3>By the end you can…</h3>
+    State the four GitOps principles, explain why the pull model takes cluster credentials out of CI, describe what happens when someone edits a live object by hand, and name what Git should not hold.
+  </div>
+
+  <h2>The problem before the tool</h2>
+  <p>A team deploys with a CI job that runs <code>helm upgrade</code> against production. It works. Six months later:</p>
+  <ul>
+    <li>An engineer raised a memory limit with <code>kubectl edit</code> during an incident. Nobody wrote it down. The next deploy silently reverts it, and the incident repeats.</li>
+    <li>The CI system holds an admin credential for every cluster. A compromised pipeline plugin is now a compromised production.</li>
+    <li>“What is running in prod right now, and who changed it?” takes an afternoon of reading pipeline logs.</li>
+    <li>Rebuilding a cluster after a region failure means replaying months of pipeline runs in the right order.</li>
+  </ul>
+  <p>None of these are Kubernetes problems. Kubernetes already reconciles: a Deployment controller keeps the right number of Pods running. The gap is one level up. Nothing reconciles the <em>Deployment object itself</em> against a recorded intent. GitOps adds that loop.</p>
+
+  <h2>The four principles</h2>
+  <p>The CNCF OpenGitOps project defines GitOps with four principles. They are short enough to memorise and precise enough to test a tool against:</p>
+  <table>
+    <tr><th>Principle</th><th>What it means in practice</th></tr>
+    <tr><td><strong>1. Declarative</strong></td><td>The system is described as the state you want (YAML manifests, Helm values, Kustomize overlays), not as a script of steps.</td></tr>
+    <tr><td><strong>2. Versioned and immutable</strong></td><td>That desired state is stored so every version is kept and cannot be rewritten: in practice a Git history (or an OCI artifact) with review and revert.</td></tr>
+    <tr><td><strong>3. Pulled automatically</strong></td><td>Software agents fetch the desired state from the source. Nobody pushes it into the cluster.</td></tr>
+    <tr><td><strong>4. Continuously reconciled</strong></td><td>The agents keep observing the actual state and act to bring it back to the desired state, not only at deploy time.</td></tr>
+  </table>
+  <p>Principle 4 is the one that separates GitOps from “we keep our YAML in Git”. If nothing notices when the live state drifts, you have version control, not GitOps.</p>
+
+  <h2>Push versus pull</h2>
+  <figure class="diagram" data-hint="Hover a node for its explanation · full screen for the notes">
+    <iframe src="diagrams/gitops-loop.html" title="Architecture: GitOps pull model with CI, config repo, image registry and an in-cluster agent" loading="lazy"></iframe>
+    <figcaption><strong>Follow the arrows into the cluster boundary.</strong> Nothing outside it writes to the API server. CI builds images and proposes changes to Git; the agent inside the cluster pulls, diffs and applies. Credentials to change the cluster never leave it.
+      <pre><code>engineer ──PR──▶ config repo ◀──pull── agent (in cluster) ──apply──▶ kube-apiserver ──▶ workloads
+CI ──push image──▶ registry ◀──pull image── workloads
+CI ──"bump tag" PR──▶ config repo        (CI has no cluster credential)</code></pre>
+    </figcaption>
+  </figure>
+  <table>
+    <tr><th></th><th>Push-based CD</th><th>Pull-based GitOps</th></tr>
+    <tr><td>Who talks to the API server</td><td>The CI runner</td><td>An agent inside the cluster</td></tr>
+    <tr><td>Where cluster credentials live</td><td>In CI, for every target cluster</td><td>In the cluster only (plus read access to Git)</td></tr>
+    <tr><td>When state is checked</td><td>At deploy time</td><td>Every reconcile interval, and on webhooks</td></tr>
+    <tr><td>Manual change after deploy</td><td>Unnoticed until the next deploy overwrites it</td><td>Reported as drift; reverted if self-heal is on</td></tr>
+    <tr><td>Clusters behind a firewall</td><td>CI needs inbound network access</td><td>Agent needs outbound access to Git and registry only</td></tr>
+  </table>
+  <p>Push is not wrong. Many teams run push pipelines well. Pull is a better fit when there are many clusters, strict separation of duties, or clusters that CI cannot reach.</p>
+
+  <h2>Reconciliation, step by step</h2>
+  <ol>
+    <li><strong>Fetch.</strong> The agent pulls the repository at a configured revision (a branch, tag or commit), on an interval or when a webhook fires.</li>
+    <li><strong>Render.</strong> It turns the source into plain manifests: runs Kustomize, renders a Helm chart, or reads YAML as is.</li>
+    <li><strong>Diff.</strong> It compares the rendered objects with the live objects from the API server, ignoring fields other controllers own.</li>
+    <li><strong>Apply.</strong> If they differ and automation is on, it applies the change (often with server-side apply), optionally deleting objects that left Git (pruning).</li>
+    <li><strong>Assess.</strong> It watches health: did the Deployment finish rolling out? Then it reports status and waits for the next loop.</li>
+  </ol>
+  <p>This is the same <a href="../01-desired-state.html">observe, diff, act loop</a> as every Kubernetes controller. The GitOps agent is a controller whose desired state happens to live outside the cluster.</p>
+
+  <h2>What Git should not hold</h2>
+  <ul>
+    <li><strong>Plain secret values.</strong> Git history is forever and widely cloned. <a href="08-secrets-policy-and-operations.html">Lesson 8</a> covers the patterns that keep values out.</li>
+    <li><strong>State owned by another controller.</strong> If an HPA sets <code>replicas</code>, Git must not also set it, or the two will fight. Leave the field out, or tell the agent to ignore it.</li>
+    <li><strong>Data.</strong> Database rows, volumes and queues are not desired state. GitOps rebuilds a cluster's configuration, not its data; backups still matter.</li>
+    <li><strong>Imperative one-off jobs</strong> that must run exactly once. Model them as hooks or Jobs with care, or keep them out of the reconcile loop.</li>
+  </ul>
+
+  <div class="callout">
+    <h3>Costs and when not to bother</h3>
+    <p>GitOps adds a controller to run and upgrade, a second repository or folder to maintain, and a delay between merge and deploy (seconds with webhooks, minutes with polling). Engineers lose the ability to fix things quickly with <code>kubectl</code>, which is the point, but you need a written break-glass procedure. A single throwaway cluster run by one person may not need any of it. The benefit grows with the number of people, clusters and audits.</p>
+  </div>
+
+  <div class="hand">
+    <h3>✍️ Do it by hand</h3>
+    <ol>
+      <li>During an incident someone runs <code>kubectl scale deploy/shop --replicas=20</code>. Git says 6. Self-heal is on. What happens, and how quickly?</li>
+      <li>Which of the four principles does a nightly cron job that runs <code>kubectl apply -f repo/</code> from a CI runner break?</li>
+      <li>Name the one credential CI still needs in the pull model, and the one it no longer needs.</li>
+    </ol>
+    <details><summary>Show answer</summary>
+      <p>1) The agent sees live (20) differ from Git (6) on its next reconcile, usually within a few minutes or sooner if it watches the object, and scales back to 6. The fix during an incident is to change Git, or suspend auto-sync under a break-glass procedure. If an HPA owns replicas, Git should not set them at all.</p>
+      <p>2) It is pushed, not pulled (3), and it reconciles once a night rather than continuously (4). It also cannot detect drift between runs.</p>
+      <p>3) CI still needs push access to the image registry and permission to open pull requests on the config repo. It no longer needs any Kubernetes credential.</p>
+    </details>
+  </div>
+
+  <h2 id="references">Sources</h2>
+  <ul>
+    <li><a href="https://opengitops.dev/">OpenGitOps principles (CNCF)</a></li>
+    <li><a href="https://argo-cd.readthedocs.io/en/stable/core_concepts/">Argo CD core concepts</a></li>
+    <li><a href="https://fluxcd.io/flux/concepts/">Flux core concepts</a></li>
+    <li><a href="https://kubernetes.io/docs/reference/using-api/server-side-apply/">Kubernetes server-side apply and field ownership</a></li>
+  </ul>
+
+  <section id="quiz"></section>
+</main>
+<script type="application/json" id="quiz-data">
+[
+ {"q":"Which principle distinguishes GitOps from simply storing YAML in Git?","options":["Declarative","Versioned and immutable","Continuously reconciled","Written in YAML"],"answer":2,"why":"Without continuous reconciliation nothing notices or corrects drift between deploys."},
+ {"q":"In the pull model, which component holds credentials to change the cluster?","options":["The CI runner","The image registry","An agent running inside the cluster","The Git server"],"answer":2,"why":"The agent pulls from Git and applies locally; CI holds no cluster credential."},
+ {"q":"An HPA scales a Deployment that Git also gives a fixed replicas value. What is the right fix?","options":["Turn off self-heal everywhere","Remove replicas from Git or ignore that field","Run the HPA in a different namespace","Commit the HPA's current value to Git every minute"],"answer":1,"why":"Two owners for one field fight. Let the HPA own replicas and keep it out of the desired state the agent enforces."},
+ {"q":"What does GitOps not restore when you rebuild a cluster from Git?","options":["Deployments","Namespaces and RBAC","Data in persistent volumes","Ingress rules"],"answer":2,"why":"Git holds configuration, not data. Volume and database backups are still required."}
+]
+</script>
+<script src="lessons.js"></script>
+<script src="../../course.js"></script>
+</body>
+</html>

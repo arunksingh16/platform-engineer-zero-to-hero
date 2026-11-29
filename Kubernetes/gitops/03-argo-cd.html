@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>3. Argo CD in depth · GitOps for Kubernetes</title>
+<meta name="description" content="Argo CD components, the Application and AppProject resources, automated sync with prune and self-heal, sync waves and hooks, health assessment, diff customisation and drift.">
+<link rel="stylesheet" href="../../style.css">
+</head>
+<body data-lesson="3">
+<main>
+  <span class="tag">Lesson 3</span>
+  <h1>Argo CD in depth</h1>
+  <p class="lead">Argo CD is the most widely used GitOps agent for Kubernetes. Its core is one custom resource, the <code>Application</code>: “render this path of this repository and keep it applied to that cluster and namespace.” Everything else, from projects to waves to health, is about doing that safely.</p>
+
+  <div class="goal">
+    <h3>By the end you can…</h3>
+    Name Argo CD's components and what each does, write an Application with automated sync, restrict it with an AppProject, order resources with sync waves and hooks, and tell sync status apart from health.
+  </div>
+
+  <h2>The parts</h2>
+  <table>
+    <tr><th>Component</th><th>Job</th></tr>
+    <tr><td><code>argocd-repo-server</code></td><td>Clones repositories and renders manifests (plain YAML, Kustomize, Helm, config management plugins). Caches the result per commit.</td></tr>
+    <tr><td><code>argocd-application-controller</code></td><td>The reconcile loop: compares rendered with live state, syncs, assesses health. Can be sharded across replicas by cluster.</td></tr>
+    <tr><td><code>argocd-server</code></td><td>API, web UI and CLI endpoint. SSO and Argo CD's own RBAC are enforced here.</td></tr>
+    <tr><td><code>argocd-applicationset-controller</code></td><td>Generates Applications from templates (lesson 5).</td></tr>
+    <tr><td>Redis, Dex (optional)</td><td>Cache; an OIDC bridge for SSO providers.</td></tr>
+  </table>
+
+  <h2>An Application</h2>
+  <pre><code>apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: shop-prod
+  namespace: argocd
+  finalizers:
+  - resources-finalizer.argocd.argoproj.io   # delete app → delete its resources
+spec:
+  project: shop
+  source:
+    repoURL: https://github.com/acme/platform-config.git
+    targetRevision: main
+    path: apps/shop/overlays/prod
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: shop
+  syncPolicy:
+    automated:
+      prune: true        # delete live objects that were removed from Git
+      selfHeal: true     # revert manual changes to live objects
+    syncOptions:
+    - CreateNamespace=true
+    - ServerSideApply=true
+    retry:
+      limit: 5
+      backoff: {duration: 10s, factor: 2, maxDuration: 3m}</code></pre>
+  <p>The <code>apiVersion</code> says <code>v1alpha1</code>, but the Application API has been stable in practice for years. Three settings deserve care:</p>
+  <ul>
+    <li><strong><code>automated</code></strong> makes Argo CD sync when Git changes. Without it, the app shows OutOfSync and waits for someone to press Sync.</li>
+    <li><strong><code>prune</code></strong> deletes objects removed from Git. It is off by default because a bad commit that deletes a folder would otherwise delete production. Turn it on, but protect critical objects with the annotation <code>argocd.argoproj.io/sync-options: Prune=false</code>.</li>
+    <li><strong><code>selfHeal</code></strong> reverts manual changes to live objects. Without it, drift is reported but left in place.</li>
+  </ul>
+
+  <h2>AppProject: the guard rail</h2>
+  <p>An Application can only do what its project allows. Projects are how one Argo CD serves many teams without each team being able to deploy anything anywhere.</p>
+  <pre><code>apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata: {name: shop, namespace: argocd}
+spec:
+  sourceRepos:
+  - https://github.com/acme/platform-config.git
+  destinations:
+  - server: https://kubernetes.default.svc
+    namespace: shop
+  clusterResourceWhitelist: []          # no cluster-scoped objects (no CRDs, no ClusterRoles)
+  namespaceResourceBlacklist:
+  - {group: "", kind: ResourceQuota}    # quotas are set by the platform team
+  roles:
+  - name: deployer
+    policies:
+    - p, proj:shop:deployer, applications, sync, shop/*, allow
+    groups: [shop-team]</code></pre>
+  <p>Avoid putting real workloads in the built-in <code>default</code> project, which allows any repository and destination.</p>
+
+  <h2>Sync status and health are different questions</h2>
+  <figure class="diagram" data-hint="Hover a state for what it means · full screen for the notes">
+    <iframe src="diagrams/argocd-sync.html" title="Lifecycle: an Argo CD Application from commit to Synced and Healthy, with failure and drift paths" loading="lazy"></iframe>
+    <figcaption><strong>Two axes, one screen.</strong> Sync status answers “does live match Git?”; health answers “is it working?”. A bad image is Synced and Degraded: Argo CD did its job, and the change is wrong. Fix forward or <code>git revert</code>; either way Git moves first.
+      <pre><code>commit → OutOfSync → Syncing → Synced/Progressing → Synced/Healthy
+            ▲            │ admission denied        │ crash or timeout
+            │            ▼                         ▼
+            │        Sync failed ─retry─▶ Syncing   Degraded ─fix or revert─▶ OutOfSync
+            └──────────── kubectl edit (drift) ◀── Synced/Healthy</code></pre>
+    </figcaption>
+  </figure>
+  <p>Health comes from built-in checks per kind: a Deployment is Healthy when its rollout completes, Progressing while it rolls, Degraded when it exceeds <code>progressDeadlineSeconds</code>. For custom resources you can add health checks written in Lua in the <code>argocd-cm</code> ConfigMap, so that, say, a database operator's CR reports Degraded instead of always Healthy.</p>
+
+  <h2>Ordering: sync waves and hooks</h2>
+  <p>By default Argo CD applies resources in a sensible kind order (namespaces before Deployments, and so on). When you need more, annotate:</p>
+  <pre><code># run a schema migration before the new version starts
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: shop-migrate
+  annotations:
+    argocd.argoproj.io/hook: PreSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+---
+# create the CRD before the custom resources that use it
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"</code></pre>
+  <ul>
+    <li><strong>Phases:</strong> PreSync hooks run first, then the main sync, then PostSync hooks once everything is healthy. SyncFail hooks run if the sync fails.</li>
+    <li><strong>Waves:</strong> within a phase, lower waves apply first, and Argo CD waits for each wave to be healthy before starting the next. The default wave is 0; negative numbers go earlier.</li>
+  </ul>
+  <p>Hooks are imperative steps inside a declarative system. Keep them idempotent: a PreSync migration may run again on every sync.</p>
+
+  <h2>Diffing and fields you do not own</h2>
+  <p>Some fields are set by other controllers: replicas by an HPA, a CA bundle injected by cert-manager, defaults filled in by a mutating webhook. If Argo CD diffs them, the app flaps OutOfSync forever. Tell it to ignore them:</p>
+  <pre><code>spec:
+  ignoreDifferences:
+  - group: apps
+    kind: Deployment
+    jsonPointers: [/spec/replicas]
+  syncPolicy:
+    syncOptions:
+    - RespectIgnoreDifferences=true   # also leave the field alone when syncing</code></pre>
+  <p>Server-side apply helps too: it tracks which manager owns each field, so Argo CD only fights over fields it actually set.</p>
+
+  <h2>Refresh, webhooks and rollback</h2>
+  <ul>
+    <li>Argo CD polls repositories on an interval (about three minutes by default). Configure a Git webhook to <code>argocd-server</code> and changes are picked up in seconds.</li>
+    <li><code>argocd app rollback</code> redeploys a previous revision from history, but only when auto-sync is off; otherwise the next loop re-applies Git. In a GitOps workflow, <code>git revert</code> is the rollback.</li>
+    <li><strong>Sync windows</strong> on a project allow or deny syncs on a schedule, for example no automatic prod syncs on Friday afternoon.</li>
+  </ul>
+
+  <div class="hand">
+    <h3>✍️ Do it by hand</h3>
+    <ol>
+      <li>A refactor PR accidentally drops <code>service.yaml</code> from <code>apps/shop/base/kustomization.yaml</code> and merges. What happens to the live Service with <code>prune: false</code>? With <code>prune: true</code>?</li>
+      <li>An app shows Synced and Degraded. Is this an Argo CD problem? What do you check first?</li>
+      <li>Your CRD and its custom resources live in the same Application and the first sync fails with “no matches for kind”. Fix it.</li>
+    </ol>
+    <details><summary>Show answer</summary>
+      <p>1) With <code>prune: false</code>, the Service keeps running and the app shows OutOfSync with the Service marked as requiring pruning; nothing is deleted until someone prunes. With <code>prune: true</code>, Argo CD deletes the Service on the next sync and traffic stops. Protect critical resources with the <code>Prune=false</code> sync option, and make deletions visible in PR diffs.</p>
+      <p>2) No. Sync worked; the workload is unhealthy. Check the Deployment's events and Pod status: image pull errors, crash loops, failing readiness probes.</p>
+      <p>3) Put the CRD in an earlier sync wave (for example <code>"-1"</code>), or add the sync option <code>SkipDryRunOnMissingResource=true</code> to the custom resources.</p>
+    </details>
+  </div>
+
+  <h2 id="references">Sources</h2>
+  <ul>
+    <li><a href="https://argo-cd.readthedocs.io/en/stable/operator-manual/architecture/">Argo CD architecture</a></li>
+    <li><a href="https://argo-cd.readthedocs.io/en/stable/user-guide/auto_sync/">Automated sync policy, prune and self-heal</a></li>
+    <li><a href="https://argo-cd.readthedocs.io/en/stable/user-guide/projects/">Projects</a> and <a href="https://argo-cd.readthedocs.io/en/stable/user-guide/sync_windows/">sync windows</a></li>
+    <li><a href="https://argo-cd.readthedocs.io/en/stable/user-guide/sync-waves/">Sync phases and waves</a> and <a href="https://argo-cd.readthedocs.io/en/stable/user-guide/resource_hooks/">resource hooks</a></li>
+    <li><a href="https://argo-cd.readthedocs.io/en/stable/operator-manual/health/">Resource health</a></li>
+    <li><a href="https://argo-cd.readthedocs.io/en/stable/user-guide/diffing/">Diffing customisation</a> and <a href="https://argo-cd.readthedocs.io/en/stable/user-guide/sync-options/">sync options</a></li>
+  </ul>
+
+  <section id="quiz"></section>
+</main>
+<script type="application/json" id="quiz-data">
+[
+ {"q":"Which Argo CD component renders Helm charts and Kustomize overlays?","options":["argocd-server","argocd-repo-server","argocd-application-controller","Dex"],"answer":1,"why":"The repo-server clones and renders; the controller compares and applies."},
+ {"q":"What does selfHeal: true do?","options":["Restarts crashed Pods","Reverts manual changes to live objects back to Git","Deletes objects removed from Git","Retries failed image pulls"],"answer":1,"why":"Self-heal corrects drift. Pruning deletes objects removed from Git; restarting Pods is the kubelet's job."},
+ {"q":"An Application is Synced but Degraded. What does that tell you?","options":["Argo CD failed to apply the manifests","Live matches Git, but the workload is not healthy","Git is unreachable","The project denies the destination"],"answer":1,"why":"Sync status and health are separate. The change was applied; it does not work."},
+ {"q":"With sync waves, when does wave 1 start?","options":["At the same time as wave 0","After wave 0 is applied and healthy","After PostSync hooks","Only after a manual sync"],"answer":1,"why":"Argo CD waits for each wave's resources to be healthy before applying the next."}
+]
+</script>
+<script src="lessons.js"></script>
+<script src="../../course.js"></script>
+</body>
+</html>

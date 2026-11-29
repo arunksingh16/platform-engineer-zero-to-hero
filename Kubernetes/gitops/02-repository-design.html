@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>2. Repository design · GitOps for Kubernetes</title>
+<meta name="description" content="Separating application and config repositories, Kustomize base and overlays, Helm values per environment, the rendered manifests pattern, and why environments are folders rather than branches.">
+<link rel="stylesheet" href="../../style.css">
+</head>
+<body data-lesson="2">
+<main>
+  <span class="tag">Lesson 2</span>
+  <h1>Designing the config repository</h1>
+  <p class="lead">The GitOps agent does exactly what the repository says. A repository layout that is easy to change safely is therefore most of the work. Most GitOps pain in year two traces back to layout decisions made in week one.</p>
+
+  <div class="goal">
+    <h3>By the end you can…</h3>
+    Decide whether application code and deployment config share a repository, lay out environments with Kustomize overlays or Helm values, explain why environments should be folders rather than branches, and say when to commit rendered manifests.
+  </div>
+
+  <h2>Application repo, config repo</h2>
+  <p>Most teams end up with two kinds of repository:</p>
+  <table>
+    <tr><th></th><th>Application repo</th><th>Config repo</th></tr>
+    <tr><td>Contains</td><td>Source code, Dockerfile, tests</td><td>Kubernetes manifests, overlays, Helm values</td></tr>
+    <tr><td>Changed by</td><td>Developers, many times a day</td><td>Promotion automation and reviewers</td></tr>
+    <tr><td>Output</td><td>An image in a registry</td><td>Desired state for clusters</td></tr>
+    <tr><td>Who may merge</td><td>The service team</td><td>Service team for dev; stricter owners for prod</td></tr>
+  </table>
+  <p>Why separate them? If CI writes a new image tag into the same repository that triggered CI, you need care to avoid build loops. Every code commit would also trigger a GitOps refresh. And the audit question “what changed in production?” is easier to answer from a repository that changes only when production changes. Keeping manifests next to code is fine for a small team; split when the noise or permissions start to hurt.</p>
+
+  <h2>A layout that scales</h2>
+  <pre><code>platform-config/
+├── apps/
+│   └── shop/
+│       ├── base/                 # Deployment, Service, HPA: same in every env
+│       │   ├── deployment.yaml
+│       │   ├── service.yaml
+│       │   └── kustomization.yaml
+│       └── overlays/
+│           ├── dev/kustomization.yaml       # image tag, 1 replica, debug flags
+│           ├── staging/kustomization.yaml
+│           └── prod/kustomization.yaml      # image digest, PDB, resources
+├── platform/                     # cluster add-ons: ingress, cert-manager, ESO, policies
+│   └── ...
+└── clusters/
+    ├── dev-eu-1/                 # what this cluster runs: points at apps/*/overlays/dev
+    ├── prod-eu-1/
+    └── prod-us-1/</code></pre>
+  <p>Three ideas carry it. <strong>Base plus overlays</strong> keeps what is common in one place. <strong>One folder per environment</strong> makes the difference between staging and prod a file diff anyone can read. <strong>A folder per cluster</strong> says what each cluster runs, so adding a cluster is adding a folder (or, in <a href="05-fleets-and-applicationsets.html">lesson 5</a>, a label).</p>
+
+  <h3>Kustomize overlay</h3>
+  <pre><code># apps/shop/overlays/prod/kustomization.yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../../base
+- pdb.yaml
+images:
+- name: ghcr.io/acme/shop
+  digest: sha256:4f0c…e91a        # promoted from staging, see lesson 6
+patches:
+- path: resources.yaml            # bigger requests and limits for prod</code></pre>
+
+  <h3>Helm with values per environment</h3>
+  <p>If the workload is a Helm chart, the overlay becomes a values file. Pin the chart version: a floating version means the same commit can deploy different things on different days.</p>
+  <pre><code>apps/shop/
+├── Chart.yaml            # or a reference to a chart in a registry, version pinned
+├── values.yaml           # defaults
+├── values-dev.yaml
+├── values-staging.yaml
+└── values-prod.yaml</code></pre>
+
+  <h2>Folders, not branches</h2>
+  <p>A tempting design is one branch per environment: merge <code>dev</code> into <code>staging</code> into <code>main</code>. It breaks down quickly:</p>
+  <ul>
+    <li>A merge carries <em>every</em> commit on the branch, including half-finished changes for other services.</li>
+    <li>Branches drift. Hotfixes on <code>main</code> must be back-merged, and conflicts appear in files nobody touched.</li>
+    <li>“What is different between staging and prod?” becomes a branch diff polluted by history, instead of a folder diff of current state.</li>
+  </ul>
+  <p>With folders on one branch, promotion is a small pull request that changes one value in one file. Branches remain useful for proposing changes (feature branches and pull requests), not for representing environments.</p>
+
+  <h2>Rendered manifests</h2>
+  <p>With Helm or Kustomize, the reviewer sees a one-line change in values but not what it does to the final YAML. A chart upgrade can change thirty objects behind a one-line version bump. Two answers:</p>
+  <ol>
+    <li><strong>Diff in CI.</strong> On every pull request, render both revisions (<code>kustomize build</code>, <code>helm template</code>, or <code>argocd app diff</code> / <code>flux diff kustomization</code> against a live cluster) and post the diff as a comment.</li>
+    <li><strong>Commit rendered output.</strong> CI renders the manifests and commits plain YAML to a separate folder or branch that the agent deploys. The agent does no templating; Git holds exactly what will be applied. Argo CD's Source Hydrator is an early-stage feature for this pattern.</li>
+  </ol>
+  <p>Rendered manifests cost more commits and some automation, and you must never hand-edit the rendered output. They pay off when reviews keep missing the real effect of a change.</p>
+
+  <h2>Pin everything</h2>
+  <table>
+    <tr><th>Reference</th><th>Floating (avoid)</th><th>Pinned</th></tr>
+    <tr><td>Container image</td><td><code>:latest</code>, <code>:main</code></td><td><code>:1.4.2</code> or better <code>@sha256:…</code></td></tr>
+    <tr><td>Helm chart</td><td><code>version: "*"</code></td><td><code>version: 4.11.2</code></td></tr>
+    <tr><td>Remote Kustomize base</td><td><code>github.com/org/repo//base</code></td><td><code>…//base?ref=v1.3.0</code></td></tr>
+  </table>
+  <p>A mutable tag means Git can stay the same while production changes, which defeats principle 2.</p>
+
+  <div class="callout">
+    <h3>Monorepo or one repo per team?</h3>
+    <p>One config repository for the platform is easy to search and to apply policy to, and works well up to many teams if <code>CODEOWNERS</code> protects each folder. Separate repositories per team give stronger isolation and smaller blast radius for a bad merge, at the cost of more places to look. Large organisations often do both: a platform repository for cluster add-ons, and one repository per team for their applications.</p>
+  </div>
+
+  <div class="hand">
+    <h3>✍️ Do it by hand</h3>
+    <ol>
+      <li>A reviewer approves a PR that changes <code>version: 4.11.2</code> to <code>5.0.0</code> for a Helm chart. What is the review missing, and how do you fix the process?</li>
+      <li>You need prod to use 3 replicas and a PodDisruptionBudget, but dev should not. Where do these go in the layout above?</li>
+      <li>Why is <code>image: shop:latest</code> in Git a GitOps problem even if nobody edits the cluster?</li>
+    </ol>
+    <details><summary>Show answer</summary>
+      <p>1) The rendered effect of a major chart upgrade. Render both versions in CI and post the diff on the PR, or commit rendered manifests.</p>
+      <p>2) In <code>apps/shop/overlays/prod/</code>: a replica patch (unless an HPA owns replicas) and <code>pdb.yaml</code> listed in its resources. The base stays environment neutral.</p>
+      <p>3) The tag can point at a new image without any commit, so the same Git revision describes different running software over time, and a rollback by revert may not restore the old image.</p>
+    </details>
+  </div>
+
+  <h2 id="references">Sources</h2>
+  <ul>
+    <li><a href="https://kubectl.docs.kubernetes.io/references/kustomize/kustomization/">Kustomize kustomization reference</a> (resources, images, patches)</li>
+    <li><a href="https://fluxcd.io/flux/guides/repository-structure/">Flux: ways of structuring your repositories</a></li>
+    <li><a href="https://argo-cd.readthedocs.io/en/stable/user-guide/best_practices/">Argo CD best practices: separate config and source repositories</a></li>
+    <li><a href="https://argo-cd.readthedocs.io/en/latest/user-guide/source-hydrator/">Argo CD Source Hydrator</a></li>
+    <li><a href="https://helm.sh/docs/topics/charts/">Helm charts and versioning</a></li>
+  </ul>
+
+  <section id="quiz"></section>
+</main>
+<script type="application/json" id="quiz-data">
+[
+ {"q":"Why is one branch per environment usually a poor fit for GitOps?","options":["Git cannot store more than one branch","Merging between branches carries unrelated commits and branches drift","Agents can only watch main","Branches cannot be protected"],"answer":1,"why":"A merge promotes everything on the branch, and long-lived branches diverge. Folders on one branch make promotion a small, targeted change."},
+ {"q":"In a Kustomize layout, where should settings shared by every environment live?","options":["In each overlay, copied","In the base","In the cluster folder","In the CI pipeline"],"answer":1,"why":"The base holds what is common; overlays hold only the differences."},
+ {"q":"What problem does the rendered manifests pattern solve?","options":["It makes Git faster","Reviewers see exactly what will be applied, not just a values change","It removes the need for an agent","It encrypts secrets"],"answer":1,"why":"Templating hides the real effect of small input changes; committing or diffing the rendered output exposes it."},
+ {"q":"Which image reference best satisfies 'versioned and immutable'?","options":["shop:latest","shop:main","shop:1.4.2","shop@sha256:4f0c…"],"answer":3,"why":"A digest identifies exact image content and cannot be moved. A version tag is good; a digest is stronger."}
+]
+</script>
+<script src="lessons.js"></script>
+<script src="../../course.js"></script>
+</body>
+</html>

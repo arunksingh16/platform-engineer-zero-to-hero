@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>6. Promotion across environments · GitOps for Kubernetes</title>
+<meta name="description" content="Promoting an immutable image digest from dev to staging to prod with pull requests, gates and approvals; CI-driven promotion, Argo CD Image Updater, Flux image automation and Kargo.">
+<link rel="stylesheet" href="../../style.css">
+</head>
+<body data-lesson="6">
+<main>
+  <span class="tag">Lesson 6 · Advanced</span>
+  <h1>Promoting a change across environments</h1>
+  <p class="lead">GitOps tells you how a commit reaches a cluster. It does not say how a change moves from dev to staging to prod. That part, promotion, is where most of the design choices and most of the arguments are.</p>
+
+  <div class="goal">
+    <h3>By the end you can…</h3>
+    Promote one image digest through three environments by pull request, place automated and human gates, choose between CI scripts, image automation and a promotion tool like Kargo, and roll back a promotion.
+  </div>
+
+  <h2>Promote the artifact, not the source</h2>
+  <p>A change has two parts: <strong>the image</strong> (code) and <strong>the configuration</strong> around it. The image should be built once, tested, and then the <em>same digest</em> deployed everywhere. Rebuilding for prod means prod runs something that was never tested. Configuration differs per environment on purpose, and those differences live in each environment's folder (lesson 2).</p>
+  <p>So a promotion is: copy the digest from the staging overlay into the prod overlay, in a pull request.</p>
+  <pre><code># the whole diff of a prod promotion PR
+ # apps/shop/overlays/prod/kustomization.yaml
+ images:
+ - name: ghcr.io/acme/shop
+-  digest: sha256:9b1d…07c2
++  digest: sha256:4f0c…e91a</code></pre>
+
+  <figure class="diagram" data-hint="Follow the green path · full screen for the notes">
+    <iframe src="diagrams/promotion.html" title="Workflow: an image promoted from dev to staging to prod through commits, syncs and gates" loading="lazy"></iframe>
+    <figcaption><strong>Each environment is a commit, a sync and a gate.</strong> CI never deploys. It writes to Git, and every arrow into a cluster is the agent pulling. A failed gate simply means no promotion PR is opened.
+      <pre><code>build (digest) → commit envs/dev → dev syncs → smoke tests ─pass→ PR envs/staging → staging syncs
+→ soak + SLOs → approval (CODEOWNERS) → merge envs/prod → prod syncs (canary, lesson 7)
+                              smoke tests ─fail→ stop</code></pre>
+    </figcaption>
+  </figure>
+
+  <h2>Gates</h2>
+  <table>
+    <tr><th>Gate</th><th>Where it runs</th><th>Blocks</th></tr>
+    <tr><td>Unit tests, image scan, signature</td><td>CI, before the image exists in any env</td><td>The first commit to dev</td></tr>
+    <tr><td>Rendered diff and policy checks</td><td>CI on the promotion PR (lesson 8)</td><td>Merge of the PR</td></tr>
+    <tr><td>Smoke and integration tests</td><td>Against dev or staging after sync</td><td>Opening the next promotion PR</td></tr>
+    <tr><td>Soak time and SLOs</td><td>Metrics from staging</td><td>Opening or merging the prod PR</td></tr>
+    <tr><td>Human approval</td><td>Branch protection and <code>CODEOWNERS</code> on <code>envs/prod</code></td><td>Merge of the prod PR</td></tr>
+    <tr><td>Change windows</td><td>Argo CD sync windows, or merge policy</td><td>Sync, even after merge</td></tr>
+  </table>
+  <p>Gates that need a running environment (tests, soak) run after sync, so “promotion succeeded” must mean “synced and healthy”, not “PR merged”. Wire the next step to the agent's health status: an Argo CD notification, a Flux <code>Alert</code>, or a commit status the agent writes back to the commit.</p>
+
+  <h2>Who writes the promotion commit?</h2>
+  <table>
+    <tr><th>Approach</th><th>How it works</th><th>Fits when</th></tr>
+    <tr><td>CI job</td><td>A pipeline step runs <code>kustomize edit set image</code> and opens a PR with the GitHub or GitLab CLI</td><td>Few services; you want full control and already have CI</td></tr>
+    <tr><td>Argo CD Image Updater</td><td>Watches registries for Applications annotated with an update strategy and writes new tags back to Git</td><td>Argo CD shops that want dev to follow new builds automatically</td></tr>
+    <tr><td>Flux image automation</td><td><code>ImageRepository</code> scans, <code>ImagePolicy</code> picks a version, <code>ImageUpdateAutomation</code> commits to Git where a marker comment says so</td><td>Flux shops; same use</td></tr>
+    <tr><td>Kargo</td><td>Models stages (dev, staging, prod), tracks “freight” (a set of artifact versions) and runs promotion steps that update Git</td><td>Many services and stages; you want promotion as a first-class, visible pipeline</td></tr>
+  </table>
+  <pre><code># Flux: commit the newest semver tag into the dev overlay
+apiVersion: image.toolkit.fluxcd.io/v1
+kind: ImagePolicy
+metadata: {name: shop, namespace: flux-system}
+spec:
+  imageRepositoryRef: {name: shop}
+  policy:
+    semver: {range: ">=1.0.0"}
+---
+# in apps/shop/overlays/dev/kustomization.yaml
+images:
+- name: ghcr.io/acme/shop
+  newTag: 1.4.2 # {"$imagepolicy": "flux-system:shop:tag"}</code></pre>
+  <p>All of these write to Git. None of them deploy. That keeps principle 3 intact: the agent pulls, and the history shows every promotion as a commit.</p>
+
+  <h2>Rollback</h2>
+  <ul>
+    <li><strong>Revert the promotion commit.</strong> The agent deploys the previous digest. The revert is itself reviewed and recorded.</li>
+    <li><strong>For speed,</strong> pre-approve reverts of promotion commits in your branch protection rules, so on-call can merge one without waiting for a second reviewer.</li>
+    <li><strong>Data changes do not revert.</strong> If the new version ran a migration, the old version must still work with the new schema. Use expand and contract migrations: add columns first, remove them a release later.</li>
+  </ul>
+
+  <div class="callout">
+    <h3>Common mistakes</h3>
+    <ul>
+      <li>Auto-promoting to prod on every green build without a soak or approval gate.</li>
+      <li>Different image tags per environment (<code>shop:dev</code>, <code>shop:prod</code>) that are rebuilt, not promoted.</li>
+      <li>Environment-specific code paths controlled by image builds rather than config.</li>
+      <li>Promotion PRs that also change config, so a revert undoes both.</li>
+    </ul>
+  </div>
+
+  <div class="hand">
+    <h3>✍️ Do it by hand</h3>
+    <ol>
+      <li>Your prod PR merged at 14:00. When can the promotion be called successful?</li>
+      <li>Staging and prod overlays differ in 40 lines and nobody knows why. How do you make the difference visible and keep it small?</li>
+      <li>Should dev, staging and prod all auto-update to the newest image? Pick per environment.</li>
+    </ol>
+    <details><summary>Show answer</summary>
+      <p>1) When prod reports Synced and Healthy for that commit (and, with a canary, after the rollout completes and its analysis passes), not at merge time.</p>
+      <p>2) Render both overlays in CI and diff them on every PR. Move anything that should be the same into the base, so the overlays contain only intended differences.</p>
+      <p>3) Dev: yes, follow new builds automatically. Staging: automatic PR, possibly auto-merged after dev tests pass. Prod: PR opened automatically, merged by a person or after an explicit SLO gate.</p>
+    </details>
+  </div>
+
+  <h2 id="references">Sources</h2>
+  <ul>
+    <li><a href="https://kubectl.docs.kubernetes.io/references/kustomize/kustomization/images/">Kustomize images field</a></li>
+    <li><a href="https://fluxcd.io/flux/guides/image-update/">Flux: automate image updates to Git</a></li>
+    <li><a href="https://argocd-image-updater.readthedocs.io/en/stable/">Argo CD Image Updater</a></li>
+    <li><a href="https://docs.kargo.io/">Kargo documentation</a></li>
+    <li><a href="https://argo-cd.readthedocs.io/en/stable/user-guide/sync_windows/">Argo CD sync windows</a> and <a href="https://argo-cd.readthedocs.io/en/stable/operator-manual/notifications/">notifications</a></li>
+    <li><a href="https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners">GitHub CODEOWNERS</a></li>
+  </ul>
+
+  <section id="quiz"></section>
+</main>
+<script type="application/json" id="quiz-data">
+[
+ {"q":"What should be identical in dev, staging and prod?","options":["Replica counts","The image digest being promoted","Resource limits","Ingress hostnames"],"answer":1,"why":"Build once, promote the same digest. Config differs per environment on purpose."},
+ {"q":"Which statement about Flux image automation or Argo CD Image Updater is true?","options":["They deploy directly to the cluster","They write new versions to Git, and the agent deploys","They replace CI","They only work with Helm"],"answer":1,"why":"Both update Git; deployment still happens through the normal pull loop."},
+ {"q":"What is the GitOps way to roll back a bad prod promotion?","options":["kubectl rollout undo","Revert the promotion commit","Delete the Application","Rebuild the old image"],"answer":1,"why":"A revert moves Git back to the previous digest, and the agent follows. Git stays the source of truth."},
+ {"q":"Why must the old version stay compatible with the new database schema?","options":["Because Git cannot store schemas","Because a code rollback does not undo data migrations","Because Kubernetes requires it","It does not need to"],"answer":1,"why":"Reverting the image does not revert data; expand and contract migrations make rollback safe."}
+]
+</script>
+<script src="lessons.js"></script>
+<script src="../../course.js"></script>
+</body>
+</html>
