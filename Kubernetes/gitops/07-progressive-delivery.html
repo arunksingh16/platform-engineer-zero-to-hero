@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>7. Progressive delivery · GitOps for Kubernetes</title>
+<meta name="description" content="Canary and blue-green releases with Argo Rollouts and Flagger: steps, traffic routing, metric analysis, automatic abort, and how progressive delivery interacts with GitOps.">
+<link rel="stylesheet" href="../../style.css">
+</head>
+<body data-lesson="7">
+<main>
+  <span class="tag">Lesson 7 · Advanced</span>
+  <h1>Progressive delivery with Argo Rollouts and Flagger</h1>
+  <p class="lead">GitOps makes a deploy safe to start and easy to revert. It does not stop a bad version from reaching every user before anyone reverts. Progressive delivery exposes a new version to a little traffic, measures it, and stops on its own if the numbers go wrong.</p>
+
+  <div class="goal">
+    <h3>By the end you can…</h3>
+    Explain what a Deployment's rolling update cannot do, write an Argo Rollouts canary with an analysis step, say when you need a traffic router, compare canary with blue-green, and keep Git honest after an automatic abort.
+  </div>
+
+  <h2>What a rolling update is missing</h2>
+  <p>A <a href="../02-pods-and-controllers.html">Deployment rollout</a> replaces Pods gradually and stops if new Pods fail readiness. That catches crashes. It does not catch a version that starts fine and returns 5% errors, or doubles latency. It has no notion of “10% of traffic”, no metric check, and no automatic rollback. By the time someone notices, the rollout has finished.</p>
+
+  <h2>Argo Rollouts</h2>
+  <p>Argo Rollouts adds a <code>Rollout</code> resource: a Deployment-like object (same Pod template) with a richer strategy. It is a separate controller and works with or without Argo CD.</p>
+  <pre><code>apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata: {name: shop}
+spec:
+  replicas: 10
+  selector: {matchLabels: {app: shop}}
+  template:
+    metadata: {labels: {app: shop}}
+    spec:
+      containers:
+      - name: shop
+        image: ghcr.io/acme/shop@sha256:4f0c…e91a
+  strategy:
+    canary:
+      stableService: shop-stable
+      canaryService: shop-canary
+      trafficRouting:
+        nginx: {stableIngress: shop}     # or istio, Gateway API plugin, ALB, SMI
+      steps:
+      - setWeight: 10
+      - analysis:
+          templates: [{templateName: error-rate}]
+      - setWeight: 50
+      - pause: {duration: 10m}
+      # after the last step the canary becomes the new stable</code></pre>
+  <pre><code>apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata: {name: error-rate}
+spec:
+  metrics:
+  - name: error-rate
+    interval: 1m
+    count: 5
+    failureLimit: 1                       # a second failed measurement aborts
+    successCondition: result[0] &lt; 0.01
+    provider:
+      prometheus:
+        address: http://prometheus.monitoring:9090
+        query: |
+          sum(rate(http_requests_total{service="shop-canary",code=~"5.."}[2m]))
+          /
+          sum(rate(http_requests_total{service="shop-canary"}[2m]))</code></pre>
+
+  <figure class="diagram" data-hint="Hover Analysis for how it decides · full screen for the notes">
+    <iframe src="diagrams/canary-rollout.html" title="Lifecycle: an Argo Rollouts canary moving from 10% to 50% to promoted, with abort and manual pause" loading="lazy"></iframe>
+    <figcaption><strong>The controller walks the steps; analysis can stop it.</strong> If the error rate fails the condition more than <code>failureLimit</code> times, the Rollout aborts: traffic goes back to the stable version and the canary scales down. A <code>pause: {}</code> with no duration waits for a person to promote.
+      <pre><code>synced → 10% → analysis ─pass→ 50% (pause 10m) ─pass→ promoted (100%)
+                    │ fail limit hit              │ pause: {}
+                    ▼                             ▼
+                 aborted ─new commit→ synced    paused ─promote→ promoted</code></pre>
+    </figcaption>
+  </figure>
+
+  <h2>Do you need a traffic router?</h2>
+  <p>Without <code>trafficRouting</code>, Argo Rollouts approximates weights with replica counts: 10% with 10 replicas means 1 canary Pod. That is coarse (with 4 replicas you cannot do 10%), and the share of requests depends on load balancing. With a router (NGINX, Istio, Gateway API through a plugin, AWS ALB and others), the weight is an exact share of requests, independent of replica counts, and you can route by header for internal testers first. If you already run one of these, use it; see the <a href="../traffic/index.html">traffic course</a> for what each one is.</p>
+
+  <h2>Canary or blue-green?</h2>
+  <table>
+    <tr><th></th><th>Canary</th><th>Blue-green</th></tr>
+    <tr><td>Exposure</td><td>Gradual: a slice of real traffic</td><td>All at once, after the preview version is tested</td></tr>
+    <tr><td>Extra capacity</td><td>Small</td><td>A full second copy during the switch</td></tr>
+    <tr><td>Rollback</td><td>Shift weight back to stable</td><td>Switch the active Service back, instantly</td></tr>
+    <tr><td>Needs</td><td>Enough traffic for metrics to mean something</td><td>A good pre-switch test of the preview Service</td></tr>
+    <tr><td>Fits</td><td>High-traffic stateless services</td><td>Low-traffic services, or ones that cannot run two versions on live traffic</td></tr>
+  </table>
+  <p>Analysis is only as good as the metric. A service with ten requests a minute cannot tell 1% errors from noise in five minutes. Choose metrics that the canary affects on its own (filter by the canary Service or Pod labels), and include latency, not just errors.</p>
+
+  <h2>Flagger, for Flux users</h2>
+  <p>Flagger does the same job with a different shape: you keep your ordinary Deployment, and a <code>Canary</code> resource tells Flagger to create the primary and canary copies, shift traffic through a mesh or ingress, run metric checks and webhooks (for load tests or approvals), and promote or roll back. It is a Flux project and fits naturally with Flux's Git-first workflow, though it does not require Flux.</p>
+
+  <h2>Where GitOps hands over</h2>
+  <p>The agent syncs the Rollout spec, the new image digest, once. From then on, the Rollouts controller owns the progress. That boundary has consequences:</p>
+  <ul>
+    <li>Argo CD understands Rollouts: a paused Rollout shows as Suspended, an aborted one as Degraded. You can see the canary from the Argo CD UI and promote it with the Rollouts plugin or CLI.</li>
+    <li><strong>After an abort, Git is wrong.</strong> Git says the new digest; the cluster runs the old one. Do not leave it that way. Revert the promotion commit so desired and actual state agree again, then fix forward.</li>
+    <li>Never let both a Deployment in Git and a Rollout manage the same Pods. Migrate by having the Rollout reference the existing Deployment with <code>workloadRef</code>, then scale the Deployment down.</li>
+  </ul>
+
+  <div class="hand">
+    <h3>✍️ Do it by hand</h3>
+    <ol>
+      <li>A Rollout with 4 replicas and no traffic router has <code>setWeight: 10</code>. What actually happens?</li>
+      <li>The analysis query returns no data because the canary label is misspelled. What should happen, and how do you make sure it does?</li>
+      <li>A canary aborts at 03:00. Morning on-call sees Argo CD showing Degraded. What two things do they do, in order?</li>
+    </ol>
+    <details><summary>Show answer</summary>
+      <p>1) Weight is approximated with whole Pods and the canary count rounds up, so the canary gets one Pod next to three or four stable Pods: roughly 20 to 25% of traffic, not 10%. Use a traffic router for exact weights.</p>
+      <p>2) It should fail or be inconclusive, never pass. An empty result makes <code>result[0]</code> invalid, which errors the measurement; keep a low <code>consecutiveErrorLimit</code> and test the query against a real canary before relying on it.</p>
+      <p>3) First revert the promotion commit so Git matches what is running (stable). Then investigate the canary's metrics and logs and prepare a fixed version.</p>
+    </details>
+  </div>
+
+  <h2 id="references">Sources</h2>
+  <ul>
+    <li><a href="https://argo-rollouts.readthedocs.io/en/stable/features/canary/">Argo Rollouts canary strategy</a> and <a href="https://argo-rollouts.readthedocs.io/en/stable/features/bluegreen/">blue-green strategy</a></li>
+    <li><a href="https://argo-rollouts.readthedocs.io/en/stable/features/analysis/">Analysis and progressive delivery</a> and <a href="https://argo-rollouts.readthedocs.io/en/stable/analysis/prometheus/">Prometheus provider</a></li>
+    <li><a href="https://argo-rollouts.readthedocs.io/en/stable/features/traffic-management/">Traffic management</a></li>
+    <li><a href="https://argo-rollouts.readthedocs.io/en/stable/migrating/">Migrating to Rollouts (workloadRef)</a></li>
+    <li><a href="https://docs.flagger.app/">Flagger documentation</a></li>
+  </ul>
+
+  <section id="quiz"></section>
+</main>
+<script type="application/json" id="quiz-data">
+[
+ {"q":"What can an Argo Rollouts canary do that a Deployment rolling update cannot?","options":["Replace Pods gradually","Abort automatically when a metric fails","Use readiness probes","Run more than one replica"],"answer":1,"why":"A rolling update reacts to readiness only; Rollouts runs metric analysis and aborts on failure."},
+ {"q":"Why use a traffic router with a canary?","options":["It is required by Kubernetes","Weights become exact request shares, independent of replica counts","It removes the need for metrics","It makes the image smaller"],"answer":1,"why":"Without one, weights are approximated by replica ratios."},
+ {"q":"A canary aborts. What should you do in Git?","options":["Nothing; the cluster is fine","Revert the promotion commit so Git matches what runs","Delete the Rollout","Force-sync the bad version"],"answer":1,"why":"After an abort, Git describes a version that is not running. Revert to make desired and actual state agree."},
+ {"q":"When is blue-green a better fit than canary?","options":["High traffic and cheap capacity","Low traffic, where canary metrics would be noise","When you have no Services","Never"],"answer":1,"why":"Canary analysis needs enough traffic to be meaningful; blue-green tests a full preview then switches."}
+]
+</script>
+<script src="lessons.js"></script>
+<script src="../../course.js"></script>
+</body>
+</html>

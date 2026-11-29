@@ -1,6 +1,6 @@
 # Platform Engineering: Zero to Hero
 
-A practical, self-guided learning path for platform engineering. Eleven published tracks cover Networking fundamentals, Kubernetes fundamentals, Kubernetes production engineering, CNI networking, Ingress/gateways/service mesh, OpenShift, AKS, Observability, Code analysis, AI infrastructure and inference engineering. Other topics below remain roadmap items rather than published lessons.
+A practical, self-guided learning path for platform engineering. Twelve published tracks cover Networking fundamentals, Kubernetes fundamentals, Kubernetes production engineering, CNI networking, Ingress/gateways/service mesh, GitOps, OpenShift, AKS, Observability, Code analysis, AI infrastructure and inference engineering. Other topics below remain roadmap items rather than published lessons.
 Access github pages - https://arunksingh16.github.io/platform-engineer-zero-to-hero
 
 ## Courses
@@ -14,6 +14,7 @@ Access github pages - https://arunksingh16.github.io/platform-engineer-zero-to-h
 | [Kubernetes: production engineering](Kubernetes/production/index.html) | Available | 12 advanced modules: fleet architecture, etcd, IAM, policy, security, storage recovery, networking, nodes, capacity, upgrades, incidents and operators; executable labs and recovery evidence |
 | Kubernetes: Pod networking and the CNI | Available | The network model, the packet path and MTU, NetworkPolicy enforcement, Flannel/Calico/Cilium/cloud CNIs, and eBPF |
 | [Kubernetes: Ingress, gateways and service mesh](Kubernetes/traffic/index.html) | Available | Ingress controllers, Gateway API, Kong/API gateways, Istio and service mesh decisions |
+| [Kubernetes: GitOps](Kubernetes/gitops/index.html) | Available | 8 lessons: OpenGitOps principles and the pull model, config repository design, Argo CD, Flux, ApplicationSets and multi-cluster fleets, promotion, progressive delivery with Argo Rollouts/Flagger, secrets, policy, drift and recovery |
 | Kubernetes platforms: OpenShift for senior SREs | Available | Operator-managed architecture, installation, MachineConfig and updates, OLM, OAuth and SCCs, OVN-Kubernetes, routers, storage, multi-tenancy, etcd and operations, fleet management |
 | Kubernetes platforms: AKS production operations | Available | Ownership, node pools, Entra/workload identity, Azure CNI and IP budgeting, ingress/egress/DNS, autoscaling, upgrades, CSI storage, recovery and incident response |
 | Kubernetes platforms: EKS | Planned | AWS specifics layered on the vendor-neutral course; lessons are not published yet |
@@ -69,6 +70,8 @@ Kubernetes/                Course
   01-...html to 09-...html Interactive lessons, ending in a references page
   cni/                     Child course: Pod networking and the CNI (5 lessons)
   traffic/                 Child course: Ingress, gateways and service mesh (5 lessons)
+  gitops/                  Child course: GitOps with Argo CD and Flux (8 lessons)
+    diagrams/              Archify diagrams (HTML + .delivery.json receipts)
   production/              Advanced operations handbook (12 modules, labs, runbooks)
   openshift/               Platform track: OpenShift for senior SREs (15 lessons)
   aks/                     Platform track: AKS production operations (9 lessons)

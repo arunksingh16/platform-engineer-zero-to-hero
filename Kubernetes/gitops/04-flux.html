@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>4. Flux · GitOps for Kubernetes</title>
+<meta name="description" content="Flux's toolkit controllers, GitRepository, OCIRepository, Kustomization and HelmRelease, dependencies and health checks, bootstrap, and a side-by-side comparison with Argo CD.">
+<link rel="stylesheet" href="../../style.css">
+</head>
+<body data-lesson="4">
+<main>
+  <span class="tag">Lesson 4</span>
+  <h1>Flux, and choosing between Flux and Argo CD</h1>
+  <p class="lead">Flux solves the same problem as Argo CD with a different shape. Instead of one Application object and a UI, Flux is a set of small controllers, each owning one custom resource, wired together through Kubernetes itself. If Argo CD feels like a product, Flux feels like a toolkit.</p>
+
+  <div class="goal">
+    <h3>By the end you can…</h3>
+    Name the Flux controllers and their resources, write a GitRepository plus Kustomization and a HelmRelease, order dependencies with <code>dependsOn</code>, and choose between Flux and Argo CD for a given organisation.
+  </div>
+
+  <h2>The controllers</h2>
+  <table>
+    <tr><th>Controller</th><th>Resources</th><th>Job</th></tr>
+    <tr><td>source-controller</td><td><code>GitRepository</code>, <code>OCIRepository</code>, <code>HelmRepository</code>, <code>HelmChart</code>, <code>Bucket</code></td><td>Fetches sources on an interval and stores them as versioned artifacts inside the cluster.</td></tr>
+    <tr><td>kustomize-controller</td><td><code>Kustomization</code></td><td>Builds a path of a source with Kustomize, applies it with server-side apply, prunes, waits for health, decrypts SOPS secrets.</td></tr>
+    <tr><td>helm-controller</td><td><code>HelmRelease</code></td><td>Installs and upgrades charts with the Helm SDK, with tests, rollback and drift detection.</td></tr>
+    <tr><td>notification-controller</td><td><code>Provider</code>, <code>Alert</code>, <code>Receiver</code></td><td>Sends events to Slack, Teams or Git commit status; receives webhooks to trigger an immediate reconcile.</td></tr>
+    <tr><td>image-reflector and image-automation</td><td><code>ImageRepository</code>, <code>ImagePolicy</code>, <code>ImageUpdateAutomation</code></td><td>Optional. Scan registries and commit new image tags back to Git (lesson 6).</td></tr>
+  </table>
+
+  <h2>A source and a Kustomization</h2>
+  <pre><code>apiVersion: source.toolkit.fluxcd.io/v1
+kind: GitRepository
+metadata: {name: platform-config, namespace: flux-system}
+spec:
+  interval: 1m
+  url: https://github.com/acme/platform-config
+  ref: {branch: main}
+  secretRef: {name: git-readonly}
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata: {name: shop, namespace: flux-system}
+spec:
+  interval: 10m              # re-apply and correct drift at least this often
+  sourceRef: {kind: GitRepository, name: platform-config}
+  path: ./apps/shop/overlays/prod
+  prune: true
+  wait: true                 # healthy only when every applied object is ready
+  timeout: 5m
+  targetNamespace: shop
+  dependsOn:
+  - name: platform-addons    # e.g. cert-manager and its CRDs first</code></pre>
+  <div class="callout">
+    <h3>Two things called Kustomization</h3>
+    <p><code>kustomize.toolkit.fluxcd.io</code> <code>Kustomization</code> is a Flux custom resource that says “apply this path”. <code>kustomize.config.k8s.io</code> <code>Kustomization</code> is the <code>kustomization.yaml</code> file Kustomize reads inside that path. Flux reconciles the first, which builds the second.</p>
+  </div>
+  <p>Note what is <em>not</em> there: no UI object, no project. Ordering is <code>dependsOn</code> between Kustomizations rather than waves within one app. Tenancy is Kubernetes RBAC: set <code>spec.serviceAccountName</code> and the controller impersonates that account, so a tenant's Kustomization can only create what its ServiceAccount may create.</p>
+
+  <h2>Helm, the Flux way</h2>
+  <pre><code>apiVersion: source.toolkit.fluxcd.io/v1
+kind: HelmRepository
+metadata: {name: ingress-nginx, namespace: flux-system}
+spec:
+  interval: 1h
+  url: https://kubernetes.github.io/ingress-nginx
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata: {name: ingress-nginx, namespace: ingress}
+spec:
+  interval: 30m
+  chart:
+    spec:
+      chart: ingress-nginx
+      version: "4.11.x"           # semver range; pin exactly in prod if you prefer
+      sourceRef: {kind: HelmRepository, name: ingress-nginx, namespace: flux-system}
+  values:
+    controller: {replicaCount: 3}
+  upgrade:
+    remediation: {retries: 3, strategy: rollback}
+  driftDetection: {mode: enabled}</code></pre>
+  <p>The difference from Argo CD matters for operations. Argo CD renders a chart with <code>helm template</code> and applies the YAML, so there is no Helm release and <code>helm list</code> shows nothing. Flux performs a real Helm install or upgrade, so release history, Helm hooks and <code>helm rollback</code> semantics behave as chart authors expect.</p>
+
+  <h2>Bootstrap and OCI</h2>
+  <ul>
+    <li><code>flux bootstrap github --owner=acme --repository=platform-config --path=clusters/prod-eu-1</code> installs Flux and commits Flux's own manifests to that path, so Flux manages its own upgrades through Git from the first minute.</li>
+    <li>Flux can pull desired state from an OCI registry instead of Git (<code>OCIRepository</code>). CI runs <code>flux push artifact</code> after review; clusters pull a signed, immutable artifact and never need Git credentials. Argo CD also supports OCI sources in recent versions.</li>
+  </ul>
+
+  <h2>Flux or Argo CD?</h2>
+  <table>
+    <tr><th>Question</th><th>Argo CD</th><th>Flux</th></tr>
+    <tr><td>UI for developers</td><td>Rich built-in UI with resource tree, diffs and logs</td><td>No built-in UI; CLI, events and third-party UIs</td></tr>
+    <tr><td>Multi-tenancy</td><td>AppProjects plus Argo CD's own RBAC and SSO</td><td>Kubernetes RBAC via ServiceAccount impersonation</td></tr>
+    <tr><td>Many clusters</td><td>Natural hub and spoke from one instance</td><td>Usually installed per cluster; can target remote clusters by kubeconfig</td></tr>
+    <tr><td>Helm</td><td>Template then apply; no Helm release</td><td>Real Helm releases via the SDK</td></tr>
+    <tr><td>Ordering</td><td>Sync waves and hooks inside one app</td><td><code>dependsOn</code> between Kustomizations and HelmReleases</td></tr>
+    <tr><td>Image update automation</td><td>Argo CD Image Updater (separate project)</td><td>Built-in image controllers</td></tr>
+    <tr><td>Progressive delivery</td><td>Argo Rollouts</td><td>Flagger</td></tr>
+  </table>
+  <p>Rules of thumb, not laws. Choose <strong>Argo CD</strong> when many application teams want a UI to see and debug their deployments and a central team runs a fleet from one place. Choose <strong>Flux</strong> when the platform is driven by platform engineers who live in Git and <code>kubectl</code>, when clusters are isolated or at the edge, or when real Helm releases matter. Both are CNCF graduated projects. Some organisations run Flux for cluster add-ons and Argo CD for application teams; that works, as long as no object is owned by both.</p>
+
+  <div class="hand">
+    <h3>✍️ Do it by hand</h3>
+    <ol>
+      <li>Your app's Kustomization fails with “no matches for kind Certificate”. cert-manager is installed by another Kustomization. Fix the ordering.</li>
+      <li>A team asks why <code>helm list -A</code> shows their release on one cluster and nothing on another. One cluster runs Flux, the other Argo CD. Which is which?</li>
+      <li>How do you stop tenant A's Kustomization from creating a ClusterRoleBinding?</li>
+    </ol>
+    <details><summary>Show answer</summary>
+      <p>1) Add <code>dependsOn: [{name: cert-manager}]</code> to the app's Kustomization, and set <code>wait: true</code> on the cert-manager one so it is Ready only when the CRDs and webhook are up.</p>
+      <p>2) Flux shows a release (it uses the Helm SDK). Argo CD renders and applies, so there is no Helm release record.</p>
+      <p>3) Set <code>serviceAccountName</code> on the tenant's Kustomization to a ServiceAccount bound only to a namespaced Role in tenant A's namespace. Platform admins can enforce a default with the controller flag <code>--default-service-account</code> so tenants cannot omit it.</p>
+    </details>
+  </div>
+
+  <h2 id="references">Sources</h2>
+  <ul>
+    <li><a href="https://fluxcd.io/flux/components/">Flux components</a>: <a href="https://fluxcd.io/flux/components/source/gitrepositories/">GitRepository</a>, <a href="https://fluxcd.io/flux/components/kustomize/kustomizations/">Kustomization</a>, <a href="https://fluxcd.io/flux/components/helm/helmreleases/">HelmRelease</a></li>
+    <li><a href="https://fluxcd.io/flux/installation/bootstrap/">Flux bootstrap</a> and <a href="https://fluxcd.io/flux/cheatsheets/oci-artifacts/">OCI artifacts</a></li>
+    <li><a href="https://fluxcd.io/flux/installation/configuration/multitenancy/">Flux multi-tenancy lockdown</a></li>
+    <li><a href="https://argo-cd.readthedocs.io/en/stable/user-guide/helm/">Argo CD Helm support</a></li>
+    <li><a href="https://www.cncf.io/projects/">CNCF project maturity levels</a></li>
+  </ul>
+
+  <section id="quiz"></section>
+</main>
+<script type="application/json" id="quiz-data">
+[
+ {"q":"Which Flux controller fetches Git repositories and OCI artifacts?","options":["kustomize-controller","helm-controller","source-controller","notification-controller"],"answer":2,"why":"source-controller fetches and stores sources; the others consume them."},
+ {"q":"How does Flux order 'install cert-manager before my app'?","options":["Sync waves","dependsOn between Kustomizations","PreSync hooks","Alphabetical file order"],"answer":1,"why":"Flux expresses ordering as dependencies between reconcilers."},
+ {"q":"Why does helm list show nothing for a chart deployed by Argo CD?","options":["Argo CD deletes the release secret","Argo CD renders the chart and applies plain manifests","Helm 3 hides releases","The chart failed"],"answer":1,"why":"Argo CD uses helm template; there is no Helm release object."},
+ {"q":"In Flux, what limits what a tenant's Kustomization may create?","options":["An AppProject","The ServiceAccount it impersonates via serviceAccountName","A sync window","The Git branch name"],"answer":1,"why":"Flux applies as the given ServiceAccount, so Kubernetes RBAC is the guard rail."}
+]
+</script>
+<script src="lessons.js"></script>
+<script src="../../course.js"></script>
+</body>
+</html>

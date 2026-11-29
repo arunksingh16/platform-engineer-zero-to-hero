@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "6b128994-e676-4070-812e-ae24e8dbf037",
+  "status": "current",
+  "command": "deliver",
+  "type": "workflow",
+  "input": "/home/user/platform-engineer-zero-to-hero/.archify/workflow-promotion-20261129-212300/candidate.json",
+  "output": "/home/user/platform-engineer-zero-to-hero/Kubernetes/gitops/diagrams/promotion.html",
+  "specification": {
+    "sha256": "f5982203952f34b6b2e10df3e8b1b30050580b14ddc4e4d03b623a1b5578de55",
+    "bytes": 3747
+  },
+  "artifact": {
+    "sha256": "d5551171fb46077c111f58564e673806b947f5a4050aeb65804d81b75a99aa31",
+    "bytes": 935812
+  }
+}

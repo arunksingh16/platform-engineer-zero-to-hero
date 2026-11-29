@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>5. Fleets and ApplicationSets · GitOps for Kubernetes</title>
+<meta name="description" content="The app of apps pattern, ApplicationSet generators and templates, hub and spoke versus agent per cluster, multi-tenancy, controller sharding and deletion safety.">
+<link rel="stylesheet" href="../../style.css">
+</head>
+<body data-lesson="5">
+<main>
+  <span class="tag">Lesson 5 · Advanced</span>
+  <h1>App of apps, ApplicationSets and many clusters</h1>
+  <p class="lead">One Application per service per cluster is fine for ten Applications. At forty services and twelve clusters it is 480 hand-written files that drift apart. This lesson is about generating that set from a small description, and about the blast radius you create when you do.</p>
+
+  <div class="goal">
+    <h3>By the end you can…</h3>
+    Bootstrap a cluster with app of apps, write an ApplicationSet with cluster, Git and matrix generators, choose between hub and spoke and agent per cluster, and stop a generator from deleting production.
+  </div>
+
+  <h2>App of apps</h2>
+  <p>Applications are Kubernetes objects, so Git can hold them too. A single “root” Application points at a folder of Application manifests; syncing it creates all the others.</p>
+  <pre><code>clusters/prod-eu-1/
+├── root.yaml                 # the only thing applied by hand (or by bootstrap)
+└── apps/
+    ├── cert-manager.yaml     # kind: Application
+    ├── ingress-nginx.yaml
+    └── shop.yaml</code></pre>
+  <p>It is simple and debuggable, and it is the usual way to bootstrap a cluster. Its weakness is repetition: every cluster folder holds near-identical files, and adding a cluster means copying a folder and editing it carefully.</p>
+
+  <h2>ApplicationSet: generate, don't copy</h2>
+  <p>An ApplicationSet has <strong>generators</strong>, which produce a list of parameter sets, and a <strong>template</strong>, which is rendered once per set into an Application.</p>
+  <table>
+    <tr><th>Generator</th><th>Produces one set per…</th><th>Typical use</th></tr>
+    <tr><td>List</td><td>Item in a literal list</td><td>A handful of fixed targets</td></tr>
+    <tr><td>Cluster</td><td>Cluster registered in Argo CD (optionally selected by label)</td><td>Deploy add-ons to every prod cluster</td></tr>
+    <tr><td>Git directories / files</td><td>Folder or JSON/YAML file in a repo</td><td>One app per folder under <code>apps/</code></td></tr>
+    <tr><td>Matrix, Merge</td><td>Combination of two generators</td><td>Every app × every cluster</td></tr>
+    <tr><td>Pull request</td><td>Open PR in a repository</td><td>Preview environments per PR</td></tr>
+    <tr><td>SCM provider</td><td>Repository in an organisation</td><td>Onboard new team repositories automatically</td></tr>
+  </table>
+  <pre><code>apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata: {name: apps-prod, namespace: argocd}
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+  - matrix:
+      generators:
+      - clusters:
+          selector: {matchLabels: {env: prod}}       # every cluster Secret labelled env=prod
+      - git:
+          repoURL: https://github.com/acme/platform-config.git
+          revision: main
+          directories: [{path: apps/*}]             # every folder under apps/
+  template:
+    metadata:
+      name: '{{.path.basename}}-{{.name}}'          # e.g. shop-prod-eu-1
+    spec:
+      project: apps-prod                             # fixed, never templated from input
+      source:
+        repoURL: https://github.com/acme/platform-config.git
+        targetRevision: main
+        path: '{{.path.path}}/overlays/prod'
+      destination:
+        server: '{{.server}}'
+        namespace: '{{.path.basename}}'
+      syncPolicy:
+        automated: {prune: true, selfHeal: true}
+  syncPolicy:
+    preserveResourcesOnDeletion: true               # deleting the set leaves workloads running</code></pre>
+  <p>Adding a cluster is now registering it with the label <code>env=prod</code>. Adding a service is adding a folder. Neither touches this file.</p>
+
+  <figure class="diagram" data-hint="Hover a node for its explanation · full screen for the notes">
+    <iframe src="diagrams/fleet-applicationset.html" title="Architecture: hub and spoke Argo CD with an ApplicationSet generating one Application per cluster" loading="lazy"></iframe>
+    <figcaption><strong>One object fans out to the fleet.</strong> The ApplicationSet reads folders from Git and cluster Secrets by label, renders one Application per pair, and the application controller applies each to its cluster. The management cluster holds a credential for every spoke.
+      <pre><code>ApplicationSet ──read dirs──▶ config repo
+      │ ──select by label──▶ cluster Secrets (env=dev|staging|prod)
+      └─render──▶ Applications ──▶ application controller ──apply──▶ dev / staging / prod clusters</code></pre>
+    </figcaption>
+  </figure>
+
+  <h2>Hub and spoke, or an agent per cluster?</h2>
+  <table>
+    <tr><th></th><th>Hub and spoke (one Argo CD)</th><th>Agent per cluster (Argo CD or Flux in each)</th></tr>
+    <tr><td>Single view of the fleet</td><td>Yes, one UI</td><td>Needs extra tooling or a UI aggregator</td></tr>
+    <tr><td>Credentials</td><td>Hub holds admin-level access to every spoke</td><td>Each cluster holds only its own</td></tr>
+    <tr><td>Hub outage</td><td>No deploys anywhere; running workloads unaffected</td><td>Only that cluster affected</td></tr>
+    <tr><td>Network</td><td>Hub must reach every spoke API server</td><td>Each cluster needs outbound to Git and registry only</td></tr>
+    <tr><td>Scale limits</td><td>Controller memory and API traffic grow with fleet; shard the controller</td><td>Scales with clusters by construction</td></tr>
+  </table>
+  <p>A common middle ground is one hub per region or per environment: prod clusters are managed by a prod hub that dev engineers cannot touch, and a compromised dev hub cannot reach prod. Whatever you choose, treat the hub as a tier-0 system: it is the most privileged thing you run.</p>
+
+  <h2>Tenancy and the ApplicationSet trap</h2>
+  <p>Whoever can create or edit an ApplicationSet can create Applications. If the template takes <code>project</code> or <code>destination</code> from generator input (a file in a team's repository, a PR label), a team can point it at a project or namespace they do not own. Rules that keep it safe:</p>
+  <ul>
+    <li>Hard-code <code>project</code> in the template, and let the AppProject restrict repositories and destinations.</li>
+    <li>Only platform administrators create ApplicationSets in the Argo CD namespace. If teams need their own, use the “ApplicationSets in any namespace” feature with an allow list of SCM providers and projects.</li>
+    <li>Use <code>missingkey=error</code> so a missing parameter fails loudly instead of rendering an empty path.</li>
+  </ul>
+
+  <h2>Deletion safety</h2>
+  <p>Generators can remove Applications as easily as they create them. A cluster Secret relabelled by mistake, or a folder renamed in a refactor, makes the generator stop producing that Application, and the ApplicationSet deletes it. With the resources finalizer, Argo CD then deletes the workloads too.</p>
+  <ul>
+    <li><code>spec.syncPolicy.preserveResourcesOnDeletion: true</code> keeps the workloads when generated Applications are deleted.</li>
+    <li><code>spec.syncPolicy.applicationsSync: create-update</code> lets the ApplicationSet create and update Applications but never delete them; <code>create-only</code> is stricter still.</li>
+    <li>Roll changes out environment by environment. ApplicationSet <em>Progressive Syncs</em> (a RollingSync strategy that updates dev, then staging, then prod groups in steps) exists but is an alpha feature behind a flag; otherwise use separate ApplicationSets per environment.</li>
+  </ul>
+
+  <h2>Scaling the controller</h2>
+  <p>One application controller watches every resource it manages in every cluster. Past a few thousand Applications or a few dozen busy clusters, run several controller replicas with sharding (clusters are distributed across shards), give the repo-server more replicas for rendering, and use webhooks rather than shorter polling intervals.</p>
+
+  <div class="hand">
+    <h3>✍️ Do it by hand</h3>
+    <ol>
+      <li>You add a new cluster Secret labelled <code>env=prod</code>. With the ApplicationSet above, what appears, and what do you have to commit?</li>
+      <li>Someone renames <code>apps/shop</code> to <code>apps/storefront</code>. What does the ApplicationSet do to <code>shop-prod-eu-1</code>, and which setting would have protected the running workload?</li>
+      <li>A team wants their PR-preview ApplicationSet to choose the target namespace from a PR label. What is the risk, and what limits it?</li>
+    </ol>
+    <details><summary>Show answer</summary>
+      <p>1) One Application per folder under <code>apps/</code>, for the new cluster, named <code>&lt;app&gt;-&lt;cluster&gt;</code>. Nothing to commit beyond registering the cluster.</p>
+      <p>2) <code>shop-prod-eu-1</code> is no longer generated and is deleted; <code>storefront-prod-eu-1</code> is created and deploys to a new namespace. <code>preserveResourcesOnDeletion: true</code> (or <code>applicationsSync: create-update</code>) would have kept the old workload running while you migrate.</p>
+      <p>3) Anyone who can label a PR can deploy into any namespace the project allows. Restrict the AppProject's destinations to a preview namespace pattern, and hard-code the project in the template.</p>
+    </details>
+  </div>
+
+  <h2 id="references">Sources</h2>
+  <ul>
+    <li><a href="https://argo-cd.readthedocs.io/en/stable/operator-manual/cluster-bootstrapping/">Cluster bootstrapping and app of apps</a></li>
+    <li><a href="https://argo-cd.readthedocs.io/en/stable/operator-manual/applicationset/">ApplicationSet controller</a> and <a href="https://argo-cd.readthedocs.io/en/stable/operator-manual/applicationset/Generators/">generators</a></li>
+    <li><a href="https://argo-cd.readthedocs.io/en/stable/operator-manual/applicationset/Controlling-Resource-Modification/">Controlling resource modification and deletion</a></li>
+    <li><a href="https://argo-cd.readthedocs.io/en/stable/operator-manual/applicationset/Security/">ApplicationSet security</a> and <a href="https://argo-cd.readthedocs.io/en/stable/operator-manual/applicationset/Appset-Any-Namespace/">ApplicationSets in any namespace</a></li>
+    <li><a href="https://argo-cd.readthedocs.io/en/stable/operator-manual/applicationset/Progressive-Syncs/">Progressive Syncs</a></li>
+    <li><a href="https://argo-cd.readthedocs.io/en/stable/operator-manual/high_availability/">High availability and controller sharding</a></li>
+  </ul>
+
+  <section id="quiz"></section>
+</main>
+<script type="application/json" id="quiz-data">
+[
+ {"q":"What does an ApplicationSet generator produce?","options":["Kubernetes Deployments","A list of parameter sets that fill the template","Helm charts","Cluster credentials"],"answer":1,"why":"Each parameter set renders the template once into an Application."},
+ {"q":"Which generator combination deploys every app folder to every prod cluster?","options":["List only","Matrix of a cluster generator and a Git directory generator","Pull request generator","SCM provider generator"],"answer":1,"why":"Matrix produces the cross product of clusters and folders."},
+ {"q":"What is the main security cost of hub and spoke?","options":["No UI","The hub holds credentials for every spoke cluster","Spokes need inbound internet access","It cannot use Helm"],"answer":1,"why":"Compromise of the hub reaches the whole fleet, so it is a tier-0 system."},
+ {"q":"Which setting stops an ApplicationSet from ever deleting the Applications it generated?","options":["selfHeal: false","applicationsSync: create-update","prune: true","goTemplate: true"],"answer":1,"why":"create-update allows creation and updates, but not deletion of generated Applications."}
+]
+</script>
+<script src="lessons.js"></script>
+<script src="../../course.js"></script>
+</body>
+</html>

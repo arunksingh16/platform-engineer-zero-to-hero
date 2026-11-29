@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "f6b92f86-b10d-4bcf-b436-4b78ecc07c30",
+  "status": "current",
+  "command": "deliver",
+  "type": "architecture",
+  "input": "/home/user/platform-engineer-zero-to-hero/.archify/architecture-gitops-loop-20261129-211500/candidate.json",
+  "output": "/home/user/platform-engineer-zero-to-hero/Kubernetes/gitops/diagrams/gitops-loop.html",
+  "specification": {
+    "sha256": "318181fdac0c07da240f8a8c46da09082bfb1966804228541f5f72016a4f3d9a",
+    "bytes": 3106
+  },
+  "artifact": {
+    "sha256": "0225a23c5d0e7f508163b4f18fc27baaa3d877ba93cead887ce6048cf9fdbd5c",
+    "bytes": 933860
+  }
+}

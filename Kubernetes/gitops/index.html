@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GitOps for Kubernetes</title>
+<meta name="description" content="GitOps from the reconcile loop to fleets: Argo CD, Flux, ApplicationSets, multi-cluster, promotion, progressive delivery, secrets, policy and drift.">
+<link rel="stylesheet" href="../../style.css">
+</head>
+<body data-page="index">
+<main>
+  <span class="tag">8 lessons, about 30 minutes each</span>
+  <h1>GitOps for Kubernetes</h1>
+  <p class="lead">Kubernetes already runs a control loop: you declare what you want and controllers make it so. GitOps moves that declaration into Git and adds one more loop, an agent inside the cluster that keeps the cluster matching the repository. The idea fits on a slide. Running it for fifty teams and twenty clusters, with secrets, approvals and canaries, is what this course is about.</p>
+
+  <div class="goal">
+    <h3>How each lesson works</h3>
+    <ol>
+      <li><strong>Idea</strong> in plain words, with the problem before the tool.</li>
+      <li><strong>Diagram</strong>: an explorable Archify diagram. Hover a node for its explanation, or open it full screen.</li>
+      <li><strong>Do it by hand</strong>: a short exercise with a hidden answer.</li>
+      <li><strong>Quiz</strong>: pass it to complete the lesson.</li>
+    </ol>
+  </div>
+
+  <h2>Lessons</h2>
+  <ol class="lessons" id="lessons"></ol>
+
+  <div class="callout">
+    <h3>Before you start</h3>
+    <p>This is a side course of the <a href="../index.html">Kubernetes course</a>. It assumes you know <a href="../01-desired-state.html">desired state and the control loop</a> and <a href="../02-pods-and-controllers.html">how a Deployment rolls out</a>. Lessons 1 to 4 cover one cluster; lessons 5 to 8 are the advanced material: fleets, promotion, progressive delivery, secrets, policy and operations.</p>
+  </div>
+
+  <h2>What you will be able to do</h2>
+  <p>Explain why the pull model removes cluster credentials from CI. Lay out a config repository that scales past one team. Read an Argo CD Application or a Flux Kustomization and predict what it will do, including pruning and drift. Generate applications for a fleet with an ApplicationSet without giving tenants more power than you meant to. Promote one image digest from dev to prod by pull request, roll it out as a canary that aborts on its own, and keep secret values out of Git. Know what to do when Git and the cluster disagree at 3 a.m.</p>
+
+  <p class="muted">Examples use Argo CD 3.x, Flux 2.x and Argo Rollouts 1.x APIs. Each lesson ends with its primary sources. Tool names and API versions move; check the linked documentation before you copy a manifest into production. Progress is stored only in your browser.</p>
+</main>
+<script src="lessons.js"></script>
+<script src="../../course.js"></script>
+</body>
+</html>
