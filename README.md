@@ -1,12 +1,13 @@
 # Platform Engineering: Zero to Hero
 
-A practical, self-guided learning path for platform engineering. Twelve published tracks cover Networking fundamentals, Kubernetes fundamentals, Kubernetes production engineering, CNI networking, Ingress/gateways/service mesh, GitOps, OpenShift, AKS, Observability, Code analysis, AI infrastructure and inference engineering. Other topics below remain roadmap items rather than published lessons.
+A practical, self-guided learning path for platform engineering. Thirteen published tracks cover ByteSize: How LLMs work, Networking fundamentals, Kubernetes fundamentals, Kubernetes production engineering, CNI networking, Ingress/gateways/service mesh, GitOps, OpenShift, AKS, Observability, Code analysis, AI infrastructure and inference engineering. Other topics below remain roadmap items rather than published lessons.
 Access github pages - https://arunksingh16.github.io/platform-engineer-zero-to-hero
 
 ## Courses
 
 | Area | Status | Topics |
 | --- | --- | --- |
+| [ByteSize: How LLMs work](ByteSize/index.html) | Module 1 available | 3 visual lessons on the maths that lets a model learn: slopes and gradients, gradient descent on a live loss landscape, backpropagation step by step; modules on tokens, embeddings, attention, the transformer, training and inference are planned |
 | [Networking fundamentals](Networking/index.html) | Available | 12 lessons: packet paths, CIDR/routing, DNS, TCP/UDP/TLS, L4/L7 balancing, AWS/Azure service decisions, self-managed VM proxies, private connectivity, edge delivery, capacity and troubleshooting |
 | Observability | Available | Metrics, time series, logs, traces, OpenTelemetry, SLIs, SLOs, and burn-rate alerting |
 | Code analysis | Available | Pure functions and IO, abstract syntax trees, call graphs, runtime detection, and measuring a detector honestly |
@@ -76,6 +77,8 @@ Kubernetes/                Course
   openshift/               Platform track: OpenShift for senior SREs (15 lessons)
   aks/                     Platform track: AKS production operations (9 lessons)
   eks/                     Planned platform track (directory not yet created)
+ByteSize/                  How LLMs work: short visual lessons with interactive labs
+  bytesize.css, bytesize.js  Lab styles and dependency-free interactive labs
 AIPlatformEngineering/     Collection index for the two AI courses
   01-sglang-vs-vllm.html  Redirect stub; the lesson moved to inference/04-...
   infrastructure/         10 lessons: AI infrastructure design, sizing and operations

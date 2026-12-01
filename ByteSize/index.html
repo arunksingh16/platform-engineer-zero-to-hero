@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ByteSize: How LLMs work · The platform handbook</title>
+<meta name="description" content="Short, visual lessons that explain how large language models work, starting from the school maths that lets a neuron learn.">
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="bytesize.css"></head>
+<body data-page="index"><main>
+<span class="tag">ByteSize / Module 1 published · 3 lessons</span>
+<h1>ByteSize: How LLMs work</h1>
+<p class="lead">Small lessons, one idea each, with something to play with in every one. No PhD, no hand-waving. If you can read a graph and you remember that a slope is “rise over run”, you have everything you need to begin.</p>
+
+<div class="teacher">
+  <h3>From the teacher</h3>
+  <p>Every year a student asks me, “Sir, when will I ever use this?” about slopes and derivatives. Here is my answer now: every chatbot you have used was built by computing slopes, billions of them, again and again. That school chapter is the engine of modern AI. So that is where we start.</p>
+</div>
+
+<h2>The whole journey on one page</h2>
+<p>This is what happens between you pressing Enter and a word appearing. Keep it in mind: each module zooms into one box. Click a box.</p>
+<div class="lab" data-bs="map">
+  <h3>Journey of a prompt</h3>
+  <p class="muted">The green chip is your text, changing shape as it moves through the model.</p>
+  <div class="map-stage wide-scroll"></div>
+  <p class="map-detail lab-status" role="status"></p>
+  <div class="no-js"><p>Prompt → Tokenizer (Module 2) → Embeddings (Module 3) → Attention (Module 4) → Transformer blocks and next-token probabilities (Module 5) → Sample and repeat (Module 7). Every learned number inside was set by training (Modules 1 and 6).</p></div>
+</div>
+
+<div class="engineer">
+  <h3>From the engineer</h3>
+  <p>The architecture boxes get the headlines, but the part you will debug at work is usually the training loop: a loss that will not go down, a learning rate that explodes, a gradient that vanishes. That loop is identical for one neuron and for a 70-billion-parameter model. Learn it on one neuron where you can see every number.</p>
+</div>
+
+<h2>Module 1: the maths that makes a machine learn</h2>
+<p>Three lessons, each about fifteen minutes. By the end you can take a tiny network, compute its mistake, work out how much each weight is to blame, and fix it, by hand. Then check your answer the way engineers do.</p>
+<ol class="lessons" id="lessons"></ol>
+<noscript><p>JavaScript enables the interactive labs, quizzes and saved progress. Every explanation still reads without it:</p><ol>
+<li><a href="01-slope.html">The slope: how much does the output care?</a></li>
+<li><a href="02-gradient-descent.html">One neuron learns: gradient descent</a></li>
+<li><a href="03-backpropagation.html">Passing the blame backwards: backpropagation</a></li></ol></noscript>
+
+<h2>Coming next</h2>
+<p class="muted">Planned, not published. Listed so you can see where Module 1 leads; they are not linked until they exist.</p>
+<div class="grid3 module-grid">
+  <article class="card planned"><span class="tag">Module 2</span><h3>Tokens</h3><p>Why models read chunks, not letters or words. Build a tiny byte-pair tokenizer, and see why “strawberry” is hard to count and why non-English text costs more.</p></article>
+  <article class="card planned"><span class="tag">Module 3</span><h3>Embeddings</h3><p>A token ID becomes a point in space. Drag words around a 2-D map, and see how training on “guess the neighbour” makes king − man + woman land near queen.</p></article>
+  <article class="card planned"><span class="tag">Module 4</span><h3>Attention</h3><p>Queries, keys and values as a classroom: each word raises its hand and asks who matters. Animated attention weights on a real sentence, and why cost grows with the square of context.</p></article>
+  <article class="card planned"><span class="tag">Module 5</span><h3>The transformer and next-token prediction</h3><p>Stack attention and the neuron from Module 1 into a block, repeat it, add softmax. One forward pass, from IDs to probabilities, with every shape labelled.</p></article>
+  <article class="card planned"><span class="tag">Module 6</span><h3>Training at scale</h3><p>Module 1’s loop on trillions of tokens: batches, Adam, learning-rate warm-up, loss curves you will meet at work, then fine-tuning and RLHF in plain words.</p></article>
+  <article class="card planned"><span class="tag">Module 7</span><h3>Inference</h3><p>Temperature and top-p as a dial you can turn, the KV cache, and why answers stream one token at a time. The bridge into <a href="../AIPlatformEngineering/inference/index.html">Inference engineering</a>.</p></article>
+</div>
+
+<h2>How each lesson works</h2>
+<div class="grid3">
+  <article class="card"><h3>Picture first</h3><p>An everyday analogy you can explain to a friend: a hill in fog, a dimmer switch, a row of gears.</p></article>
+  <article class="card"><h3>Then the knob</h3><p>A live lab. Change one number and watch the effect. Predict first, then check.</p></article>
+  <article class="card"><h3>Then the maths, gently</h3><p>Only the formula you just watched, and the one line of code that runs it. A short quiz closes the lesson.</p></article>
+</div>
+</main><script src="lessons.js"></script><script src="../course.js"></script><script src="bytesize.js"></script></body></html>

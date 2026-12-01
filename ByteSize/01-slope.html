@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>1. The slope · ByteSize: How LLMs work</title>
+<meta name="description" content="Derivatives for engineers new to AI: nudge a knob, watch the output, and read the slope that tells a model which way to learn.">
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="bytesize.css">
+</head>
+<body data-lesson="1">
+<main>
+  <span class="tag">Module 1 · Lesson 1</span>
+  <h1>The slope: how much does the output care?</h1>
+  <p class="lead">A language model is a machine with billions of knobs. Learning means turning those knobs so its mistakes get smaller. Before you can turn a knob the right way, you need one number for it: if I turn this a tiny bit, how much does the output change, and in which direction? That number is the slope, and mathematicians call it the derivative.</p>
+
+  <div class="goal">
+    <h3>By the end you can…</h3>
+    Measure a slope with a nudge, explain why a smaller nudge gives the true slope, read the sign of a slope as “which way is downhill”, and say what a gradient is when there are many knobs.
+  </div>
+
+  <h2>Picture it: a hill in thick fog</h2>
+  <figure class="illustration">
+    <svg viewBox="0 0 620 280" role="img" aria-label="A walker on a foggy hillside, feeling the slope with their feet and stepping downhill">
+      <path d="M0 40 L60 50 L420 226 L620 240 L620 280 L0 280 Z" fill="var(--signal-soft)" stroke="var(--signal)" stroke-width="2"/>
+      <g class="hiker-step">
+        <circle cx="120" cy="43" r="7" fill="var(--ink)"/>
+        <line x1="120" y1="50" x2="120" y2="68" stroke="var(--ink)" stroke-width="3" stroke-linecap="round"/>
+        <line x1="120" y1="68" x2="112" y2="80" stroke="var(--ink)" stroke-width="3" stroke-linecap="round"/>
+        <line x1="120" y1="68" x2="129" y2="82" stroke="var(--ink)" stroke-width="3" stroke-linecap="round"/>
+        <line x1="120" y1="56" x2="132" y2="62" stroke="var(--ink)" stroke-width="3" stroke-linecap="round"/>
+        <text x="136" y="30" class="lbl-grad" font-size="12">“ground drops this way →”</text>
+      </g>
+      <rect x="0" y="0" width="620" height="280" fill="var(--paper)" opacity=".35"/>
+      <ellipse cx="80" cy="150" rx="140" ry="40" fill="var(--paper)" opacity=".7"/>
+      <ellipse cx="520" cy="110" rx="170" ry="60" fill="var(--paper)" opacity=".8"/>
+      <ellipse cx="330" cy="40" rx="150" ry="30" fill="var(--paper)" opacity=".6"/>
+      <circle cx="520" cy="236" r="6" fill="var(--grad)"/>
+      <text x="520" y="266" text-anchor="middle" class="lbl" font-size="12">valley (lowest mistake)</text>
+      <text x="470" y="100" text-anchor="middle" class="lbl-muted" font-size="12">can’t see the valley…</text>
+    </svg>
+    <figcaption>You cannot see the valley. You can only feel the ground under your feet. That feeling, which way it tilts and how steeply, is the slope.</figcaption>
+  </figure>
+  <p>Imagine you are on a hillside in fog so thick you cannot see a metre ahead. You want to get to the bottom. You cannot see the valley, but you can feel the ground: it tilts down to your right, quite steeply. So you take a step to the right. Then you feel again. Then step again.</p>
+  <p>That is exactly the position a neural network is in. It cannot “see” the best settings for its knobs. It can only measure, at the settings it has right now, which way its mistake goes down. The tilt under its feet is the derivative.</p>
+
+  <div class="teacher">
+    <h3>From the teacher</h3>
+    <p>In school we wrote slope as <strong>rise ÷ run</strong>. Keep that. Everything in this lesson, and honestly most of how AI learns, is rise ÷ run with a very small run.</p>
+  </div>
+
+  <h2>The nudge test</h2>
+  <p>Take any machine with one input knob <code>x</code> and one output <code>f(x)</code>. To measure how much the output cares about the knob:</p>
+  <ol>
+    <li>Read the output now: <code>f(x)</code>.</li>
+    <li>Nudge the knob by a small amount <code>h</code> and read again: <code>f(x + h)</code>.</li>
+    <li>Divide the change in output by the change in input.</li>
+  </ol>
+  <p class="formula">slope ≈ ( f(x + h) − f(x) ) ÷ h  =  rise ÷ run</p>
+  <p>Try it below. The curve is <code>f(x) = ½(x − 3)² + 1</code>, a valley with its bottom at <code>x = 3</code>. Drag the green point or use the sliders. The dashed orange line joins your point to the nudged point; the solid orange line is the true tilt of the curve at your point.</p>
+
+  <div class="lab" data-bs="slope">
+    <h3>Lab: measure a slope with a nudge</h3>
+    <p class="muted">Predict before you click: what happens to the dashed line as the nudge gets smaller?</p>
+    <p class="no-js">At x = 1 with a nudge of h = 1, f goes from 3 to 1.5, so rise ÷ run = −1.5. The exact slope there is −2. With h = 0.01 the nudge estimate is −1.995, almost exactly −2.</p>
+  </div>
+
+  <p>Three things to notice:</p>
+  <ul>
+    <li><strong>A big nudge lies a little.</strong> With <code>h = 1</code> the dashed line cuts across the curve and its slope is off. The curve bends within that run.</li>
+    <li><strong>A small nudge tells the truth.</strong> Press <em>Shrink the nudge</em>. As <code>h</code> shrinks, the dashed line swings onto the solid one. Zoom in far enough on any smooth curve and it looks straight. The slope of that straight piece is the derivative, written <code>f′(x)</code> or <code>df/dx</code>.</li>
+    <li><strong>The sign is a compass.</strong> On the left of the valley the slope is negative: increasing <code>x</code> makes <code>f</code> go down. On the right it is positive. At the bottom it is zero. So the rule is always: <em>step against the sign of the slope</em>. Press <em>Roll downhill</em> to watch that rule run on its own.</li>
+  </ul>
+
+  <h2>The derivative, without the scary symbols</h2>
+  <p>Written formally, the derivative is the nudge test with the nudge shrunk towards zero:</p>
+  <p class="formula">f′(x) = lim<sub>h→0</sub> ( f(x + h) − f(x) ) ÷ h</p>
+  <p>You will rarely compute that limit. For the shapes that appear in neural networks, a few rules give the answer directly. These are the only ones this module uses:</p>
+  <table>
+    <tr><th>Function</th><th>Slope</th><th>In words</th></tr>
+    <tr><td><code>c</code> (a constant)</td><td><code>0</code></td><td>Something that never moves has no tilt.</td></tr>
+    <tr><td><code>a · x</code></td><td><code>a</code></td><td>A straight line has the same tilt everywhere: the number in front.</td></tr>
+    <tr><td><code>x²</code></td><td><code>2x</code></td><td>The tilt grows the further you are from zero. Steeper on the walls of the valley.</td></tr>
+    <tr><td><code>f + g</code></td><td><code>f′ + g′</code></td><td>Slopes of added parts add up.</td></tr>
+    <tr><td><code>max(0, x)</code> (ReLU)</td><td><code>0</code> if x &lt; 0, <code>1</code> if x &gt; 0</td><td>Flat floor on the left, a 45° ramp on the right.</td></tr>
+  </table>
+  <p>Check the lab's curve with the rules: <code>½(x − 3)²</code> has slope <code>½ · 2(x − 3) = x − 3</code>. At <code>x = 1</code> that is <code>−2</code>, which is what the lab showed. (The step from <code>(x−3)²</code> to <code>2(x−3)</code> uses the chain rule, the star of <a href="03-backpropagation.html">lesson 3</a>.)</p>
+
+  <div class="engineer">
+    <h3>From the engineer</h3>
+    <p>At work you will never differentiate by hand: PyTorch and JAX do it automatically. What you do need is the intuition: what the sign means, why a slope of zero means “stuck”, and how to check a slope yourself when the numbers look wrong. The nudge test is exactly that check, in three lines:</p>
+<pre><code>def slope(f, x, h=1e-5):
+    # central difference: nudge both ways, more accurate than one-sided
+    return (f(x + h) - f(x - h)) / (2 * h)
+
+slope(lambda x: 0.5 * (x - 3) ** 2 + 1, 1.0)   # ≈ -2.0</code></pre>
+  </div>
+
+  <h2>Many knobs: the gradient</h2>
+  <p>Real models do not have one knob. A small one has millions. Picture a sound engineer's mixing desk: dozens of sliders, one output sound. To find out what one slider does, you move <em>only that slider</em>, keep the others still, and listen.</p>
+  <p>That is a <strong>partial derivative</strong>, written <code>∂f/∂w</code>: the slope of the output with respect to one knob, holding all the others fixed. Do it for every knob and list the answers. That list is the <strong>gradient</strong>:</p>
+  <p class="formula">∇f = ( ∂f/∂w₁, ∂f/∂w₂, …, ∂f/∂wₙ )</p>
+  <p>The gradient points in the direction where the output rises fastest, uphill. Its length says how steep. Its opposite, <code>−∇f</code>, points straight downhill. In the next lesson you will watch a ball follow that arrow across a landscape with two knobs.</p>
+
+  <div class="hand">
+    <h3>Do it by hand</h3>
+    <p>Take <code>f(x) = x²</code> at <code>x = 3</code>. (1) Estimate the slope with a nudge of <code>h = 0.1</code>. (2) Use the rule to get the exact slope. (3) To make <code>f</code> smaller, should <code>x</code> go up or down?</p>
+    <details><summary>Show answer</summary><p>(1) <code>(3.1² − 3²) ÷ 0.1 = (9.61 − 9) ÷ 0.1 = 6.1</code>. (2) <code>2x = 6</code>; the nudge was close and gets closer as <code>h</code> shrinks. (3) The slope is positive, so going up makes <code>f</code> bigger. Step down: decrease <code>x</code>.</p></details>
+  </div>
+
+  <h2>Key takeaways</h2>
+  <ul>
+    <li>A derivative is rise ÷ run for a tiny run: how much the output moves per unit nudge of one input.</li>
+    <li>Its sign says which way is downhill; its size says how steep. Zero means flat.</li>
+    <li>With many knobs, each has its own partial derivative. Together they form the gradient, which points uphill.</li>
+    <li>Learning will be: measure the gradient, step the opposite way, repeat.</li>
+  </ul>
+
+  <section id="quiz"></section>
+</main>
+<script type="application/json" id="quiz-data">
+[
+ {"q":"At a point where the slope of the loss with respect to a knob is −4, what should you do to the knob to reduce the loss?","options":["Decrease it","Increase it","Leave it; negative slopes are already good"],"answer":1,"why":"A negative slope means increasing the knob decreases the output. Step against the sign of the slope."},
+ {"q":"Why does a smaller nudge h give a better slope estimate?","options":["Because computers are more accurate with small numbers","Because over a tiny run a smooth curve is almost straight","Because the curve's value is smaller there"],"answer":1,"why":"Zoom in far enough and a smooth curve looks like a straight line. The slope of that line is the derivative."},
+ {"q":"What is the slope of f(x) = x² at x = 5?","options":["5","10","25"],"answer":1,"why":"The rule for x² is 2x, so 2 × 5 = 10."},
+ {"q":"A model has three knobs. What is its gradient?","options":["One number: the average slope","A list of three partial derivatives, one per knob","The value of the loss"],"answer":1,"why":"Each knob gets its own partial derivative, measured with the other knobs held still. The gradient is that list, and it points uphill."}
+]
+</script>
+<script src="lessons.js"></script>
+<script src="../course.js"></script>
+<script src="bytesize.js"></script>
+</body>
+</html>

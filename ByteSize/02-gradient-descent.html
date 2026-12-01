@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>2. Gradient descent · ByteSize: How LLMs work</title>
+<meta name="description" content="Train a single neuron yourself: measure its mistake with a loss, follow the gradient downhill, and see what the learning rate does.">
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="bytesize.css">
+</head>
+<body data-lesson="2">
+<main>
+  <span class="tag">Module 1 · Lesson 2</span>
+  <h1>One neuron learns: gradient descent</h1>
+  <p class="lead">Now we put the slope to work. We build the smallest possible “model”, a single neuron with two knobs, give it a job, measure how wrong it is, and let the slope tell us how to fix it. This loop, scaled up, is how every large language model was trained.</p>
+
+  <div class="goal">
+    <h3>By the end you can…</h3>
+    Write down what a neuron computes, explain what a loss is and why it is squared, perform one gradient-descent update by hand, and diagnose a learning rate that is too small or too large from its loss curve.
+  </div>
+
+  <h2>Meet the neuron</h2>
+  <p>A student wants to predict their quiz score from the hours they practised. A neuron makes that guess with two knobs:</p>
+  <p class="formula">ŷ = w · x + b</p>
+  <p><code>x</code> is the input (hours). <code>w</code>, the <strong>weight</strong>, says how much each hour is worth. <code>b</code>, the <strong>bias</strong>, is the starting point with zero hours. <code>ŷ</code> (“y-hat”) is the guess. A real neuron also passes this through a bend called an activation (you met ReLU in lesson 1); we add it in lesson 3. The neurons inside an LLM are this, with thousands of inputs instead of one.</p>
+
+  <div class="teacher">
+    <h3>From the teacher</h3>
+    <p>Think of a dimmer switch (<code>w</code>) and a nightlight (<code>b</code>). The dimmer decides how much each unit of input brightens the room; the nightlight is on even when the input is zero. Training is a hand reaching for both, guided only by “too bright” or “too dark”.</p>
+  </div>
+
+  <h2>Measure the mistake: the loss</h2>
+  <p>To improve, the neuron needs one number that says how wrong it is. That number is the <strong>loss</strong>. We use the squared error:</p>
+  <p class="formula">loss = (ŷ − y)²</p>
+  <p>Why squared? It is always positive, so “too high” and “too low” both count as mistakes. Big mistakes are punished much more than small ones (twice the error, four times the loss). And it is a smooth valley, so it has a slope everywhere, which is exactly what we need.</p>
+  <p>Below, one student practised <code>x = 3</code> hours and scored <code>y = 7.1</code>. Move the knobs and watch the numbers flow left to right. Then look at the two orange numbers: they are the slopes of the loss with respect to each knob.</p>
+
+  <div class="lab" data-bs="neuron">
+    <h3>Lab: one neuron, one example</h3>
+    <p class="muted">Try to make the loss zero. Watch what happens to both slopes when you get there.</p>
+    <p class="no-js">With w = 1 and b = 0.5 the neuron predicts 3.5 for a target of 7.1. The loss is (3.5 − 7.1)² = 12.96. The slopes are ∂loss/∂w = 2 × (−3.6) × 3 = −21.6 and ∂loss/∂b = 2 × (−3.6) = −7.2, both negative: raise both knobs.</p>
+  </div>
+
+  <p>Where do those slope formulas come from? Using lesson 1's rules: the loss is <code>(w·x + b − y)²</code>. Its slope with respect to <code>w</code> is <code>2(ŷ − y) · x</code>, and with respect to <code>b</code> it is <code>2(ŷ − y)</code>. Read them as a sentence: <em>blame = (how wrong you are) × (how much this knob touched the answer)</em>. The weight touched it <code>x</code> times as much as the bias, so it gets <code>x</code> times the blame. Press the <em>Nudge</em> button: the slope predicts the change in loss before it happens.</p>
+
+  <h2>The whole algorithm in one line</h2>
+  <p>Now combine the compass and a stride length. For every knob:</p>
+  <p class="formula">knob ← knob − η × slope</p>
+  <p><code>η</code> (the Greek letter eta) is the <strong>learning rate</strong>, the stride length. Positive slope: move down. Negative slope: move up. Steep slope: a bigger step; nearly flat: a tiny step. That is <strong>gradient descent</strong>. Here it is as code, for five students instead of one, using the average loss over all five (the “mean squared error”):</p>
+<pre><code>xs = [1, 2, 3, 4, 5]                 # hours practised
+ys = [3.2, 4.8, 7.1, 9.2, 10.7]      # quiz scores
+w, b, lr = 0.0, -1.0, 0.03
+
+for step in range(2000):
+    errors = [w * x + b - y for x, y in zip(xs, ys)]
+    dw = sum(2 * e * x for e, x in zip(errors, xs)) / len(xs)   # ∂loss/∂w
+    db = sum(2 * e for e in errors) / len(xs)                   # ∂loss/∂b
+    w -= lr * dw                                                # step downhill
+    b -= lr * db
+
+print(round(w, 2), round(b, 2))      # 1.94 1.18: about 2 points per hour</code></pre>
+
+  <h2>Watch it learn</h2>
+  <p>Left: the five students and the neuron's line, with its mistakes in red. Right: the <strong>loss landscape</strong>. Every point on this map is one choice of <code>(w, b)</code>, coloured by how big the loss would be there: darker is better. The star is the best possible line. The orange ball is the neuron now, and the orange arrow is <code>−gradient</code>, straight downhill.</p>
+
+  <div class="lab" data-bs="trainer">
+    <h3>Lab: train a neuron on a loss landscape</h3>
+    <p class="muted">Press One step a few times, then Train. Then try the three learning-rate presets, and click anywhere on the map to start somewhere new.</p>
+    <p class="no-js">Starting from w = 0, b = −1 with learning rate 0.03, the neuron reaches w ≈ 1.94, b ≈ 1.18 (loss ≈ 0.04) after about a thousand steps. With a learning rate of 0.09 the loss grows every step and explodes.</p>
+  </div>
+
+  <p>What you should see, and why it matters:</p>
+  <ul>
+    <li><strong>Too small (0.003):</strong> it goes the right way, but painfully slowly. Training an LLM this way would cost months longer than it should.</li>
+    <li><strong>About right (0.03):</strong> fast at first while the slope is steep, then slower as the valley flattens. The loss curve bends like a hockey stick lying down. You will see this shape on every training dashboard.</li>
+    <li><strong>Too big (0.09):</strong> each step leaps over the valley and lands higher on the other side. The loss climbs, then explodes. In real training this shows up as a loss of <code>NaN</code>.</li>
+    <li><strong>The zigzag:</strong> the valley is steep across <code>w</code> but gentle along <code>b</code>, so the ball bounces across the narrow direction and creeps along the long one. Smarter optimisers like Adam (Module 6) give each knob its own effective step size to fix exactly this.</li>
+  </ul>
+
+  <h2>Where differential equations come in</h2>
+  <p>Imagine the learning rate shrinking towards zero, with infinitely many infinitely small steps. The ball would roll smoothly down the landscape, its velocity always equal to minus the slope beneath it. That smooth motion is a differential equation, called <em>gradient flow</em>:</p>
+  <p class="formula">dw/dt = −∂L/∂w</p>
+  <p>Gradient descent is the simplest way to solve it step by step, which is <strong>Euler's method</strong> from physics and numerical maths classes: “new position = old position + time step × velocity”. The learning rate is the time step. And just as Euler's method becomes unstable when the time step is too big for how sharply the slope changes, gradient descent explodes when <code>η</code> is too big for how curved the valley is. For this landscape the limit is about <code>0.085</code>, which is why the 0.09 preset blows up.</p>
+
+  <div class="engineer">
+    <h3>From the engineer</h3>
+    <p>An LLM's training loop is this lab with three changes. The knobs number in the billions, not two. Each step uses a random <em>batch</em> of text rather than all of it (stochastic gradient descent), so the loss curve is noisy. And the learning rate follows a schedule: warm up, then decay. When a run goes wrong, the first questions are the ones you just answered by eye: is the loss falling, is it noisy, did it spike or turn into NaN? Most of the time the fix is still the learning rate.</p>
+  </div>
+
+  <div class="hand">
+    <h3>Do it by hand</h3>
+    <p>One student: <code>x = 3</code>, <code>y = 7.1</code>. Start at <code>w = 1</code>, <code>b = 0.5</code>, learning rate <code>η = 0.01</code>. Compute the prediction, the loss, both slopes, the updated knobs, and the new loss.</p>
+    <details><summary>Show answer</summary><p>ŷ = 1·3 + 0.5 = 3.5. Error = 3.5 − 7.1 = −3.6. Loss = 12.96. ∂L/∂w = 2(−3.6)(3) = −21.6; ∂L/∂b = 2(−3.6) = −7.2. Update: w = 1 − 0.01(−21.6) = 1.216; b = 0.5 − 0.01(−7.2) = 0.572. New ŷ = 1.216·3 + 0.572 = 4.22, new loss = (4.22 − 7.1)² ≈ 8.29. One step cut the loss by more than a third.</p></details>
+  </div>
+
+  <h2>Key takeaways</h2>
+  <ul>
+    <li>A neuron is <code>w · x + b</code>: knobs times inputs, plus a starting point.</li>
+    <li>The loss turns “how wrong” into one number; squared error is smooth, positive and punishes big misses.</li>
+    <li>Gradient descent: <code>knob ← knob − η × slope</code>, for every knob, repeated.</li>
+    <li>The learning rate is the stride: too small is slow, too big overshoots and explodes. It is the step size of Euler's method on gradient flow.</li>
+  </ul>
+
+  <section id="quiz"></section>
+</main>
+<script type="application/json" id="quiz-data">
+[
+ {"q":"A neuron predicts 10 for a target of 7. With squared-error loss, what is the loss?","options":["3","9","−3"],"answer":1,"why":"Loss = (ŷ − y)² = (10 − 7)² = 9. Squaring keeps it positive."},
+ {"q":"The slope of the loss with respect to w is +5 and the learning rate is 0.1. What happens to w?","options":["It increases by 0.5","It decreases by 0.5","It decreases by 5"],"answer":1,"why":"w ← w − η × slope = w − 0.1 × 5, so w goes down by 0.5."},
+ {"q":"Your training loss goes up every step and becomes NaN. What is the most likely first fix?","options":["Raise the learning rate","Lower the learning rate","Add more steps"],"answer":1,"why":"Each step is overshooting the valley. A smaller stride lets the updates settle instead of diverging."},
+ {"q":"Why does ∂loss/∂w come out x times bigger than ∂loss/∂b for ŷ = w·x + b?","options":["Because w is always larger than b","Because w is multiplied by x, so a nudge to w moves ŷ x times as much","Because the bias is not trained"],"answer":1,"why":"Blame is proportional to how much a knob moves the answer. Nudging w moves ŷ by x per unit; nudging b moves it by 1."},
+ {"q":"In the differential-equation view, what does the learning rate correspond to?","options":["The time step in Euler's method","The final loss","The number of knobs"],"answer":0,"why":"Gradient descent is Euler's method applied to gradient flow, dw/dt = −∂L/∂w. Too large a time step makes it unstable."}
+]
+</script>
+<script src="lessons.js"></script>
+<script src="../course.js"></script>
+<script src="bytesize.js"></script>
+</body>
+</html>

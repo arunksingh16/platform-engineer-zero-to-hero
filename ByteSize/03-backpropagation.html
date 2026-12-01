@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>3. Backpropagation · ByteSize: How LLMs work</title>
+<meta name="description" content="The chain rule as gears, then backpropagation step by step through a tiny network, then a gradient check like an engineer would run.">
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="bytesize.css">
+</head>
+<body data-lesson="3">
+<main>
+  <span class="tag">Module 1 · Lesson 3</span>
+  <h1>Passing the blame backwards: backpropagation</h1>
+  <p class="lead">One neuron was easy: each knob touched the answer directly. In a real network, a knob near the input affects the loss only through every layer after it. How do you find its slope? You multiply slopes along the path, and you do it backwards, from the loss to the input, so one pass answers every knob at once. That is backpropagation.</p>
+
+  <div class="goal">
+    <h3>By the end you can…</h3>
+    Explain the chain rule with gears, run a forward and a backward pass through a two-layer network by hand, say why going backwards is so much cheaper than nudging each weight, and verify gradients with a numerical check.
+  </div>
+
+  <h2>Picture it: a row of gears</h2>
+  <figure class="illustration">
+    <svg viewBox="0 0 620 230" role="img" aria-label="Three meshed gears. The big gear turns once; the middle turns twice; the small gear turns six times.">
+      <g class="gear gear-a"><circle cx="150" cy="105" r="72" fill="var(--signal-soft)" stroke="var(--signal)" stroke-width="10" stroke-dasharray="9 7"/><line x1="150" y1="105" x2="150" y2="45" stroke="var(--signal)" stroke-width="4"/></g>
+      <g class="gear gear-b"><circle cx="258" cy="105" r="36" fill="var(--note-soft)" stroke="var(--note)" stroke-width="10" stroke-dasharray="9 7"/><line x1="258" y1="105" x2="258" y2="78" stroke="var(--note)" stroke-width="4"/></g>
+      <g class="gear gear-c"><circle cx="306" cy="105" r="12" fill="var(--grad-soft)" stroke="var(--grad)" stroke-width="8" stroke-dasharray="6 5"/><line x1="306" y1="105" x2="306" y2="97" stroke="var(--grad)" stroke-width="3"/></g>
+      <text x="150" y="205" text-anchor="middle" class="lbl">w₁ turns 1×</text>
+      <text x="258" y="205" text-anchor="middle" class="lbl">z turns 2×</text>
+      <text x="320" y="160" text-anchor="start" class="lbl">loss turns 6×</text>
+      <text x="380" y="70" class="lbl-signal">z per w₁:   ×2</text>
+      <text x="380" y="95" class="lbl-signal">loss per z: ×3</text>
+      <text x="380" y="125" class="lbl-grad">loss per w₁: 2 × 3 = 6</text>
+    </svg>
+    <figcaption>If the middle gear turns 2× for each turn of the big one, and the small gear turns 3× for each turn of the middle one, the small gear turns 2 × 3 = 6× for each turn of the big one. Rates along a chain multiply.</figcaption>
+  </figure>
+  <p>That is the whole <strong>chain rule</strong>. If <code>w₁</code> moves <code>z</code>, and <code>z</code> moves the loss, then:</p>
+  <p class="formula">∂L/∂w₁ = ∂L/∂z × ∂z/∂w₁</p>
+  <p>Longer chain, more gears, more multiplications. Nothing else is new. Each layer only needs to know its own small, local slope: how much its output moves when its input moves. The full slope is the product along the path.</p>
+
+  <div class="teacher">
+    <h3>From the teacher</h3>
+    <p>Think of a group project that got a bad mark. The teacher hands the blame to whoever submitted the final report. That student passes it back to each teammate in proportion to how much their part shaped the report. Each teammate passes their share back to their own sources. Nobody needs to see the whole project, only who they took from and how much. That is backpropagation: blame flows backwards, split by local slopes.</p>
+  </div>
+
+  <h2>A network you can hold in your head</h2>
+  <p>Two neurons in a row, with a ReLU bend between them. Four knobs: <code>w₁, b₁, w₂, b₂</code>.</p>
+  <p class="formula">z = w₁·x + b₁   a = ReLU(z)   ŷ = w₂·a + b₂   L = (ŷ − y)²</p>
+  <p>Step through it below. The <span class="ok">green</span> pass goes forward and computes values. The <span style="color:var(--grad)">orange</span> pass goes backward and computes blame. Each orange wire shows its local slope: the number the blame is multiplied by as it crosses.</p>
+
+  <div class="lab" data-bs="backprop">
+    <h3>Lab: forward, backward, update</h3>
+    <p class="muted">Before each backward step, predict the number. Then press Next.</p>
+    <div class="no-js">
+      <p>Forward with x = 2, y = 3, w₁ = 0.5, b₁ = 0.5, w₂ = 2, b₂ = −1: z = 1.5, a = 1.5, ŷ = 2, L = 1.</p>
+      <p>Backward: ∂L/∂ŷ = −2; ∂L/∂w₂ = −3, ∂L/∂b₂ = −2; ∂L/∂a = −4; ∂L/∂z = −4; ∂L/∂w₁ = −8, ∂L/∂b₁ = −4.</p>
+      <p>Update with η = 0.02: the loss falls from 1 to about 0.002.</p>
+    </div>
+  </div>
+
+  <h2>Why backwards?</h2>
+  <p>You could find every slope with lesson 1's nudge test: nudge <code>w₁</code>, rerun the whole network, see how the loss moved; then do the same for <code>b₁</code>, then <code>w₂</code>… That is one extra forward pass <em>per knob</em>. For a model with 70 billion knobs, that is 70 billion forward passes for a single training step. Never going to happen.</p>
+  <p>Going backwards reuses work. Look at the lab: the blame on <code>a</code> (−4) was computed once and then shared by everything behind it. Because every path to the loss passes through the same later nodes, the backward pass computes each shared piece once. One backward pass, costing about twice a forward pass, gives the slope for <strong>every</strong> knob at once. That trick is why training giant networks is possible at all.</p>
+
+  <h2>Two warnings that come straight from the chain rule</h2>
+  <ul>
+    <li><strong>Dead ends.</strong> When <code>z</code> is negative, ReLU's slope is 0. Multiply by 0 and the blame stops: nothing behind it learns from this example. If it happens for every example, the neuron is “dead”.</li>
+    <li><strong>Fading signals.</strong> A deep network multiplies dozens of local slopes. If they are mostly below 1, the product shrinks towards zero (vanishing gradients); mostly above 1, it blows up (exploding gradients). Residual connections and normalisation layers in transformers (Module 5) exist largely to keep this product healthy.</li>
+  </ul>
+
+  <div class="engineer">
+    <h3>From the engineer</h3>
+    <p>Here is the same network in PyTorch. You write only the forward pass; <code>loss.backward()</code> does the orange half of the lab for you, for any network shape. The printed numbers are the ones you just stepped through.</p>
+<pre><code>import torch
+
+x, y = torch.tensor(2.0), torch.tensor(3.0)
+w1 = torch.tensor(0.5, requires_grad=True)
+b1 = torch.tensor(0.5, requires_grad=True)
+w2 = torch.tensor(2.0, requires_grad=True)
+b2 = torch.tensor(-1.0, requires_grad=True)
+
+z = w1 * x + b1          # forward, exactly as in the lab
+a = torch.relu(z)
+y_hat = w2 * a + b2
+loss = (y_hat - y) ** 2
+
+loss.backward()          # backward: fills .grad on every knob
+print(loss.item(), w1.grad.item(), b1.grad.item(), w2.grad.item(), b2.grad.item())
+# 1.0 -8.0 -4.0 -3.0 -2.0</code></pre>
+    <p>When you write a custom layer, check its gradients against the nudge test before trusting them. The lab's <em>Run the gradient check</em> button does exactly that, and PyTorch ships the same idea as <code>torch.autograd.gradcheck</code>.</p>
+  </div>
+
+  <div class="hand">
+    <h3>Do it by hand</h3>
+    <p>Same network, but start with <code>b₁ = −2</code> (everything else unchanged: x = 2, y = 3, w₁ = 0.5, w₂ = 2, b₂ = −1). Compute the forward values, then ∂L/∂w₂ and ∂L/∂w₁. What do you notice?</p>
+    <details><summary>Show answer</summary><p>z = 0.5·2 − 2 = −1, so a = ReLU(−1) = 0. ŷ = 2·0 − 1 = −1, L = (−1 − 3)² = 16. ∂L/∂ŷ = 2(−4) = −8. ∂L/∂w₂ = −8 × a = 0. ∂L/∂w₁ = −8 × w₂ × ReLU′(z) × x = −8 × 2 × 0 × 2 = 0. The loss is large, yet the first layer and w₂ get no blame at all: ReLU's zero slope cut the chain. Only b₂ learns from this example. That is a dead ReLU.</p></details>
+  </div>
+
+  <h2>Module 1 in one picture</h2>
+  <p>Every model you will meet in this course trains with this loop. The architectures in Modules 2 to 5 only change what happens inside “forward”.</p>
+  <table>
+    <tr><th>Step</th><th>What happens</th><th>Lesson</th></tr>
+    <tr><td>1. Forward</td><td>Push an input through the network, layer by layer, to get a prediction.</td><td>2, 3</td></tr>
+    <tr><td>2. Loss</td><td>Turn “how wrong” into one number.</td><td>2</td></tr>
+    <tr><td>3. Backward</td><td>Chain rule from the loss back to every knob: the gradient.</td><td>1, 3</td></tr>
+    <tr><td>4. Update</td><td><code>knob ← knob − η × slope</code> for every knob.</td><td>2</td></tr>
+    <tr><td>5. Repeat</td><td>Next batch of data. Millions of times.</td><td>Module 6</td></tr>
+  </table>
+
+  <h2>Key takeaways</h2>
+  <ul>
+    <li>Chain rule: slopes along a path multiply, like gear ratios.</li>
+    <li>Backpropagation applies it from the loss backwards, reusing shared work, so one backward pass gives every knob its gradient.</li>
+    <li>A zero local slope (dead ReLU) stops the blame; long chains of small or large slopes make gradients vanish or explode.</li>
+    <li>Trust, but verify: compare backprop's gradients with the nudge test.</li>
+  </ul>
+
+  <section id="quiz"></section>
+</main>
+<script type="application/json" id="quiz-data">
+[
+ {"q":"z changes 4 units per unit of w, and the loss changes 0.5 units per unit of z. How much does the loss change per unit of w?","options":["4.5","2","8"],"answer":1,"why":"Chain rule: multiply the local slopes along the path, 4 × 0.5 = 2."},
+ {"q":"Why is backpropagation run from the loss backwards instead of nudging each weight?","options":["Because computers run faster in reverse","Because one backward pass reuses shared work and gives every weight's gradient at roughly the cost of two forward passes","Because nudging gives the wrong answer"],"answer":1,"why":"Nudging needs an extra forward pass per weight. Backward reuses each shared piece of blame, so one pass covers all weights."},
+ {"q":"In the lab network, z is negative for an example. What gradient does w₁ get from that example?","options":["Zero, because ReLU's slope is 0 there","The same as when z is positive","It becomes negative"],"answer":0,"why":"The chain passes through ReLU′(z), which is 0 for negative z, so the product is 0."},
+ {"q":"Your custom layer's backprop says ∂L/∂w = 3.2, but nudging w by ±0.0001 measures 1.6. What is the most likely conclusion?","options":["The nudge test is unreliable","There is a bug in the backward pass","The learning rate is too high"],"answer":1,"why":"A central-difference check agrees with a correct gradient to many decimal places. A factor-of-two gap points to a bug, often a missing or doubled term."}
+]
+</script>
+<script src="lessons.js"></script>
+<script src="../course.js"></script>
+<script src="bytesize.js"></script>
+</body>
+</html>
