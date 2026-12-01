@@ -1,0 +1,111 @@
+/* ByteSize-only visuals. Builds on the shared handbook theme in ../style.css. */
+
+/* Two voices: the teacher's analogy and the engineer's reality check. */
+.teacher,.engineer{border-radius:var(--r-panel);padding:15px 19px 15px 62px;margin:22px 0;position:relative;border:1px solid transparent}
+.teacher{background:var(--warn-soft);border-left:3px solid var(--warn)}
+.engineer{background:var(--note-soft);border-left:3px solid var(--note)}
+.teacher::before,.engineer::before{position:absolute;left:16px;top:14px;width:32px;height:32px;border-radius:50%;display:grid;place-items:center;font:700 .8rem var(--mono)}
+.teacher::before{content:"✎";background:var(--warn);color:var(--paper);font-size:1rem}
+.engineer::before{content:"</>";background:var(--note);color:var(--paper);font-size:.66rem}
+.teacher h3,.engineer h3{margin:0 0 .35em;font-size:.82rem;font-family:var(--mono);text-transform:uppercase;letter-spacing:.08em}
+.teacher h3{color:var(--warn)}
+.engineer h3{color:var(--note)}
+.teacher p:last-child,.engineer p:last-child{margin-bottom:0}
+
+/* Interactive labs */
+.lab{background:var(--card);border:1px solid var(--line);border-radius:var(--r-panel);padding:18px 20px;margin:26px 0;box-shadow:var(--shadow)}
+.lab>h3{margin:0 0 .2em;font-size:1rem}
+.lab>.muted{font-size:.9rem;margin-top:0}
+.lab svg{display:block;width:100%;height:auto;overflow:visible;font-family:var(--mono)}
+.lab-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:18px;align-items:start}
+.lab-controls{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;margin:12px 0 4px}
+.lab-controls label{display:flex;align-items:center;gap:8px;font:.82rem var(--mono);color:var(--muted)}
+.lab-controls input[type=range]{width:150px;accent-color:var(--signal);padding:0}
+.lab-controls output{min-width:4.5ch;white-space:nowrap;color:var(--ink);font-variant-numeric:tabular-nums}
+.readout{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-top:12px}
+.readout div{background:var(--paper);border:1px solid var(--line);border-radius:var(--r-control);padding:8px 10px;font:.78rem/1.35 var(--mono);color:var(--muted)}
+.readout b{display:block;color:var(--ink);font-size:1.05rem;font-variant-numeric:tabular-nums}
+.readout .hot b{color:var(--grad)}
+.lab-status{font:.85rem/1.5 var(--mono);min-height:3em;margin:10px 0 0;padding:10px 12px;border-left:3px solid var(--signal);background:var(--signal-soft)}
+
+/* Drawing vocabulary shared by every SVG */
+:root{--grad:#c2410c;--grad-soft:#fdeee4}
+@media(prefers-color-scheme:dark){:root{--grad:#fb9a5b;--grad-soft:#2b1a10}}
+.ax{stroke:var(--line-strong);stroke-width:1}
+.gridline{stroke:var(--line);stroke-width:1}
+.tick{fill:var(--muted);font-size:11px}
+.curve{fill:none;stroke:var(--note);stroke-width:3;stroke-linecap:round}
+.fit{stroke:var(--signal);stroke-width:3;stroke-linecap:round}
+.tangent{stroke:var(--grad);stroke-width:2.5;stroke-linecap:round}
+.secant{stroke:var(--grad);stroke-width:2;stroke-dasharray:6 5}
+.rise{stroke:var(--warn);stroke-width:2}
+.dot{fill:var(--signal);stroke:var(--card);stroke-width:2}
+.dot-grad{fill:var(--grad);stroke:var(--card);stroke-width:2}
+.datum{fill:var(--card);stroke:var(--ink);stroke-width:2}
+.miss{stroke:var(--bad);stroke-width:2;stroke-dasharray:3 3}
+.lbl{fill:var(--ink);font-size:12px}
+.lbl-muted{fill:var(--muted);font-size:11px}
+.lbl-grad{fill:var(--grad);font-size:12px;font-weight:700}
+.lbl-signal{fill:var(--signal);font-size:12px;font-weight:700}
+.trail{fill:none;stroke:var(--ink);stroke-width:1.6;stroke-linejoin:round}
+.trail-dot{fill:var(--ink)}
+.ball{fill:var(--grad);stroke:var(--card);stroke-width:2.5}
+.target-star{fill:var(--card);stroke:var(--ink);stroke-width:1.5}
+
+/* Computation graph (lesson 3) */
+.node rect{fill:var(--card);stroke:var(--line-strong);stroke-width:1.5;transition:fill .3s,stroke .3s}
+.node .op{fill:var(--muted);font-size:11px}
+.node .name{fill:var(--ink);font-size:13px;font-weight:700}
+.node .val{fill:var(--signal);font-size:13px;font-weight:700;opacity:0;transition:opacity .35s}
+.node .gval{fill:var(--grad);font-size:13px;font-weight:700;opacity:0;transition:opacity .35s}
+.node.fwd rect{stroke:var(--signal);fill:var(--signal-soft)}
+.node.bwd rect{stroke:var(--grad);fill:var(--grad-soft)}
+.node.show-val .val,.node.show-grad .gval{opacity:1}
+.node.param rect{stroke-dasharray:4 3}
+.wire{stroke:var(--line-strong);stroke-width:1.6;fill:none}
+.wire.fwd{stroke:var(--signal);stroke-width:2.6}
+.wire.bwd{stroke:var(--grad);stroke-width:2.6;stroke-dasharray:7 5;animation:flow-back .6s linear infinite}
+.local{fill:var(--grad);font-size:11px;opacity:0;transition:opacity .3s}
+.local.on{opacity:1}
+@keyframes flow-back{to{stroke-dashoffset:12}}
+.steps-list{list-style:none;padding:0;margin:12px 0 0;display:grid;gap:6px;font-size:.92rem}
+.steps-list li{padding:6px 10px;border-radius:var(--r-control);color:var(--muted);max-width:none}
+.steps-list li.is-current{background:var(--paper);color:var(--ink);border:1px solid var(--line-strong)}
+.steps-list li.is-done{color:var(--ink)}
+
+/* Course map (index) */
+.map-svg .stage rect{fill:var(--card);stroke:var(--line-strong);stroke-width:1.4}
+.map-svg .stage.m1 rect{stroke:var(--grad);stroke-width:2}
+.map-svg .stage .num{fill:var(--signal);font-size:11px;font-weight:700}
+.map-svg .stage .title{fill:var(--ink);font-size:13px;font-weight:700}
+.map-svg .stage .sub{fill:var(--muted);font-size:10.5px}
+.map-svg .stage:hover rect,.map-svg .stage:focus rect{stroke:var(--signal);stroke-width:2.4}
+.map-svg .stage{cursor:pointer;outline:none}
+.map-svg .pipe{stroke:var(--line-strong);stroke-width:2;fill:none}
+.map-svg .loop{stroke:var(--signal);stroke-width:1.8;fill:none;stroke-dasharray:5 5}
+.map-svg .learn{stroke:var(--grad);stroke-width:1.6;fill:none;stroke-dasharray:3 4}
+.chip{font-size:11px;font-weight:700}
+.chip rect{fill:var(--signal);rx:5}
+.chip text{fill:var(--on-signal)}
+.map-detail{min-height:4.5em}
+/* Wide diagrams scroll sideways on phones instead of shrinking text below legibility. */
+.wide-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
+@media(max-width:700px){.wide-scroll>svg{min-width:640px}}
+
+/* Small illustrations */
+.illustration{margin:24px 0;text-align:center}
+.illustration svg{max-width:620px;width:100%;height:auto;font-family:var(--mono)}
+.illustration figcaption{font-size:.88rem;color:var(--muted);margin-top:6px}
+.gear{transform-box:fill-box;transform-origin:center}
+.gear-a{animation:spin 6s linear infinite}
+.gear-b{animation:spin 3s linear infinite reverse}
+.gear-c{animation:spin 1s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.hiker-step{animation:hike 4s ease-in-out infinite alternate}
+@keyframes hike{from{transform:translate(0,0)}to{transform:translate(118px,58px)}}
+
+.module-grid .card .tag{margin-bottom:.4em}
+.module-grid .card.planned p{color:var(--muted)}
+.formula{font:1rem/1.6 var(--mono);background:var(--code);padding:10px 14px;border-radius:var(--r-control);display:inline-block;margin:4px 0}
+
+@media print{.lab-controls,.lab button{display:none}}
