@@ -1,0 +1,162 @@
+/* Link and host networking: self-contained visuals. Builds on ../../style.css tokens.
+   The callout, lab and map rules match ByteSize's bytesize.css so the two look alike. */
+
+/* Two voices: the teacher's analogy and the engineer's reality check. */
+.teacher,.engineer{border-radius:var(--r-panel);padding:15px 19px 15px 62px;margin:22px 0;position:relative;border:1px solid transparent}
+.teacher{background:var(--warn-soft);border-left:3px solid var(--warn)}
+.engineer{background:var(--note-soft);border-left:3px solid var(--note)}
+.teacher::before,.engineer::before{position:absolute;left:16px;top:14px;width:32px;height:32px;border-radius:50%;display:grid;place-items:center;font:700 .8rem var(--mono)}
+.teacher::before{content:"✎";background:var(--warn);color:var(--paper);font-size:1rem}
+.engineer::before{content:"</>";background:var(--note);color:var(--paper);font-size:.66rem}
+.teacher h3,.engineer h3{margin:0 0 .35em;font-size:.82rem;font-family:var(--mono);text-transform:uppercase;letter-spacing:.08em}
+.teacher h3{color:var(--warn)}
+.engineer h3{color:var(--note)}
+.teacher p:last-child,.engineer p:last-child{margin-bottom:0}
+
+/* Interactive labs */
+.lab{background:var(--card);border:1px solid var(--line);border-radius:var(--r-panel);padding:18px 20px;margin:26px 0;box-shadow:var(--shadow)}
+.lab>h3{margin:0 0 .2em;font-size:1rem}
+.lab>.muted{font-size:.9rem;margin-top:0}
+.lab svg{display:block;width:100%;height:auto;overflow:visible;font-family:var(--mono)}
+.lab-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:18px;align-items:start}
+.lab-controls{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;margin:12px 0 4px}
+.lab-controls label{display:flex;align-items:center;gap:8px;font:.82rem var(--mono);color:var(--muted)}
+.lab-controls input[type=range]{width:150px;accent-color:var(--signal);padding:0}
+.lab-controls output{min-width:4.5ch;white-space:nowrap;color:var(--ink);font-variant-numeric:tabular-nums}
+.readout{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-top:12px}
+.readout div{background:var(--paper);border:1px solid var(--line);border-radius:var(--r-control);padding:8px 10px;font:.78rem/1.35 var(--mono);color:var(--muted)}
+.readout b{display:block;color:var(--ink);font-size:1.05rem;font-variant-numeric:tabular-nums}
+.readout .hot b{color:var(--grad)}
+.lab-status{font:.85rem/1.5 var(--mono);min-height:3em;margin:10px 0 0;padding:10px 12px;border-left:3px solid var(--signal);background:var(--signal-soft)}
+
+/* Drawing vocabulary shared by every SVG */
+:root{--grad:#c2410c;--grad-soft:#fdeee4}
+@media(prefers-color-scheme:dark){:root{--grad:#fb9a5b;--grad-soft:#2b1a10}}
+.lbl{fill:var(--ink);font-size:12px}
+.lbl-muted{fill:var(--muted);font-size:11px}
+.lbl-grad{fill:var(--grad);font-size:12px;font-weight:700}
+.lbl-signal{fill:var(--signal);font-size:12px;font-weight:700}
+
+.steps-list{list-style:none;padding:0;margin:12px 0 0;display:grid;gap:6px;font-size:.92rem}
+.steps-list li{padding:6px 10px;border-radius:var(--r-control);color:var(--muted);max-width:none}
+.steps-list li.is-current{background:var(--paper);color:var(--ink);border:1px solid var(--line-strong)}
+.steps-list li.is-done{color:var(--ink)}
+
+/* Course map (index) */
+.map-svg .stage rect{fill:var(--card);stroke:var(--line-strong);stroke-width:1.4}
+.map-svg .stage.m1 rect{stroke:var(--grad);stroke-width:2}
+.map-svg .stage .num{fill:var(--signal);font-size:11px;font-weight:700}
+.map-svg .stage .title{fill:var(--ink);font-size:13px;font-weight:700}
+.map-svg .stage .sub{fill:var(--muted);font-size:10.5px}
+.map-svg .stage:hover rect,.map-svg .stage:focus rect{stroke:var(--signal);stroke-width:2.4}
+.map-svg .stage{cursor:pointer;outline:none}
+.map-svg .pipe{stroke:var(--line-strong);stroke-width:2;fill:none}
+.map-svg .loop{stroke:var(--signal);stroke-width:1.8;fill:none;stroke-dasharray:5 5}
+.map-svg .learn{stroke:var(--grad);stroke-width:1.6;fill:none;stroke-dasharray:3 4}
+.chip{font-size:11px;font-weight:700}
+.chip rect{fill:var(--signal);rx:5}
+.chip text{fill:var(--on-signal)}
+.map-detail{min-height:4.5em}
+/* Wide diagrams scroll sideways on phones instead of shrinking text below legibility. */
+.wide-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
+@media(max-width:700px){.wide-scroll>svg{min-width:640px}}
+
+/* Small illustrations */
+.illustration{margin:24px 0;text-align:center}
+.illustration svg{max-width:620px;width:100%;height:auto;font-family:var(--mono)}
+.illustration figcaption{font-size:.88rem;color:var(--muted);margin-top:6px}
+
+.module-grid .card .tag{margin-bottom:.4em}
+.module-grid .card.planned p{color:var(--muted)}
+@media print{.lab-controls,.lab button{display:none}}
+
+
+/* Hosts, the switch in the middle, and the cables between them */
+.host rect{fill:var(--card);stroke:var(--line-strong);stroke-width:1.5;transition:fill .25s,stroke .25s}
+.host .name,.hub .name{fill:var(--ink);font-size:13px;font-weight:700}
+.host .op,.hub .op{fill:var(--muted);font-size:11px}
+.host.sender rect{stroke:var(--signal);fill:var(--signal-soft);stroke-width:2}
+.host.ok rect{stroke:var(--good);fill:var(--good-soft);stroke-width:2}
+.host.drop rect{stroke:var(--muted);stroke-dasharray:5 4;opacity:.75}
+.hub rect{fill:var(--paper);stroke:var(--ink);stroke-width:1.8}
+.hub.sdn rect{stroke:var(--note);fill:var(--note-soft);stroke-dasharray:7 4}
+.port-n{fill:var(--muted);font-size:10px}
+.cable{stroke:var(--line-strong);stroke-width:2.2}
+.cable.virtual{stroke:var(--note);stroke-dasharray:2 5;stroke-linecap:round}
+.badge{font-size:11.5px;font-weight:700;fill:var(--muted)}
+.badge.ok{fill:var(--good)}
+.badge.sender{fill:var(--signal)}
+.badge.drop{fill:var(--bad)}
+
+/* Frames in flight: green unicast, orange broadcast/flood, purple multicast, blue replies */
+.frame rect{fill:var(--signal);stroke:var(--card);stroke-width:1.5}
+.frame text{fill:var(--on-signal);font-size:11px;font-weight:700}
+.frame.flood rect{fill:var(--grad)}
+.frame.multi rect{fill:#7c3aed}
+.frame.reply rect{fill:var(--note)}
+.frame.flood text,.frame.multi text,.frame.reply text{fill:#fff}
+@media(prefers-color-scheme:dark){.frame.flood text,.frame.multi text,.frame.reply text{fill:#111}.frame.multi rect{fill:#c4b5fd}}
+
+/* Small tables the labs keep up to date (switch MAC table, ARP cache, cloud mapping) */
+.mac-table table{margin:12px 0 0;font:.8rem/1.4 var(--mono);width:auto;min-width:min(100%,340px)}
+.mac-table caption{text-align:left;font-weight:700;color:var(--ink);padding-bottom:4px}
+.mac-table tr.fresh td{background:var(--signal-soft);transition:background 1s}
+.lab select{max-width:100%;padding:4px 6px;border:1px solid var(--line-strong);border-radius:var(--r-control);background:var(--card)}
+.lab button:disabled,.lab select:disabled,.lab input:disabled{opacity:.55;cursor:wait}
+.host[role=button]:focus-visible rect{stroke:var(--signal);stroke-width:3}
+
+/* A MAC address, split into its two halves */
+.mac-split{font:1.15rem/1.6 var(--mono);display:flex;flex-wrap:wrap;gap:4px 0;margin:8px 0}
+.mac-split span{padding:4px 10px}
+.mac-split .oui{background:var(--note-soft);border-radius:var(--r-control) 0 0 var(--r-control)}
+.mac-split .nic{background:var(--signal-soft);border-radius:0 var(--r-control) var(--r-control) 0}
+.mac-split small{display:block;font-size:.7rem;color:var(--muted)}
+
+/* Provider comparison */
+.cloud-table{min-width:640px}
+.cloud-table td:first-child{font-weight:700;width:9.5em}
+.cloud-table th:not(:first-child),.cloud-table td:not(:first-child){width:28%}
+
+/* Illustrations (the global reduced-motion rule in style.css stops these) */
+.note-pass{animation:pass-note 5s ease-in-out infinite}
+@keyframes pass-note{
+  0%,8%{transform:translate(115px,72px)}
+  40%,55%{transform:translate(310px,115px)}
+  88%,100%{transform:translate(505px,152px)}
+}
+.ripple{transform-box:fill-box;transform-origin:center;animation:ripple 2.4s ease-out infinite;opacity:.3}
+.ripple.r2{animation-delay:.8s}.ripple.r3{animation-delay:1.6s}
+@keyframes ripple{0%{transform:scale(.2);opacity:.9}100%{transform:scale(1.6);opacity:0}}
+.host-tag{paint-order:stroke;stroke:var(--card);stroke-width:4px;stroke-linejoin:round}
+
+/* VLAN lab (lesson 4): blue VLAN 10, purple VLAN 20, a heavy dashed trunk */
+:root{--v20:#7c3aed;--v20-soft:#f1eafe}
+@media(prefers-color-scheme:dark){:root{--v20:#c4b5fd;--v20-soft:#241a3a}}
+.host.v10:not(.ok):not(.drop):not(.sender) rect{stroke:var(--note);fill:var(--note-soft);stroke-width:2}
+.host.v20:not(.ok):not(.drop):not(.sender) rect{stroke:var(--v20);fill:var(--v20-soft);stroke-width:2}
+.cable.trunk{stroke:var(--ink);stroke-width:4;stroke-dasharray:10 4}
+.vlan-tag{fill:var(--grad);font-size:11px;font-weight:700}
+
+/* Interface boxes (lessons 5 and 6) */
+.if-box rect{fill:var(--card);stroke:var(--line-strong);stroke-width:1.5;transition:fill .25s,stroke .25s}
+.if-box .name{fill:var(--ink);font-size:13px;font-weight:700}
+.if-box .op{fill:var(--muted);font-size:10.5px}
+.if-box.phys rect{stroke:var(--ink)}
+.if-box.virt rect{stroke:var(--signal);fill:var(--signal-soft)}
+.if-box.vlan rect{stroke:var(--note);fill:var(--note-soft)}
+.if-box.current rect{stroke:var(--grad);fill:var(--grad-soft);stroke-width:2.5}
+.kvm-vm{fill:var(--note-soft);stroke:var(--note);stroke-dasharray:5 4}
+.kvm-host{fill:none;stroke:var(--line-strong);stroke-dasharray:5 4}
+.pipe-line{stroke:var(--line-strong);stroke-width:2}
+.frame{transition:transform .45s ease}
+.netplan-yaml,.netplan-out{margin:4px 0 12px;font-size:.8rem;line-height:1.45}
+.steps-list li code{font-size:.78rem}
+
+/* 802.1Q header picture (lesson 4) */
+.frame-fields{display:flex;flex-wrap:wrap;font:.78rem/1.3 var(--mono);margin:12px 0;border:1px solid var(--line-strong);border-radius:var(--r-control);overflow:hidden}
+.frame-fields span{flex:1 1 auto;padding:8px 10px;border-right:1px solid var(--line);background:var(--card);text-align:center}
+.frame-fields span:last-child{border-right:0}
+.frame-fields .tag8021q{background:var(--grad-soft);color:var(--ink);font-weight:700}
+.frame-fields small{display:block;color:var(--muted);font-weight:400}
+.cmd-table{min-width:640px}
+.cmd-table td:first-child{width:34%}

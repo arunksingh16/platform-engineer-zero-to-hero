@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>3. Why the cloud has no broadcast · Link and host networking</title>
+<meta name="description" content="Why AWS, Azure and Google Cloud VPCs drop broadcast and multicast, how they answer ARP for you, what breaks because of it, and what to know before adding a second network interface.">
+<link rel="stylesheet" href="../../style.css">
+<link rel="stylesheet" href="link-host.css">
+</head>
+<body data-lesson="3">
+<main>
+  <span class="tag">Link and host networking · Lesson 3</span>
+  <h1>Why the cloud has no broadcast</h1>
+  <p class="lead">Create two VMs in the same cloud subnet and they look like two machines on a switch: same address range, ARP works, ping works. But it is an illusion, built by software, and the illusion has edges. Broadcast and multicast do not get through, ARP is answered by the platform, and a floating IP cannot be moved by shouting. This lesson shows you where those edges are, so they do not surprise you in production.</p>
+
+  <div class="goal">
+    <h3>By the end you can…</h3>
+    Explain how a cloud virtual network delivers frames without a real switch, predict what happens to ARP, broadcast and gratuitous ARP on AWS, Azure and Google Cloud, name the tools that break and their cloud replacements, and list the checks before adding a second network interface to a VM.
+  </div>
+
+  <h2>Picture it: from a village square to a hotel</h2>
+  <figure class="illustration">
+    <svg viewBox="0 0 620 240" role="img" aria-label="Left: a village square where one person shouts and everyone hears. Right: a hotel where every guest calls the front desk, which looks up the room in its register.">
+      <rect x="10" y="10" width="285" height="220" rx="12" fill="var(--grad-soft)" stroke="var(--line-strong)"/>
+      <text x="152" y="34" text-anchor="middle" class="lbl-grad">office LAN: a village square</text>
+      <circle cx="152" cy="130" r="34" fill="none" stroke="var(--grad)" stroke-width="3" class="ripple"/>
+      <circle cx="152" cy="130" r="34" fill="none" stroke="var(--grad)" stroke-width="3" class="ripple r2"/>
+      <circle cx="152" cy="130" r="12" fill="var(--grad)"/>
+      <g fill="var(--grad)"><circle cx="60" cy="80" r="10"/><circle cx="245" cy="80" r="10"/><circle cx="60" cy="190" r="10"/><circle cx="245" cy="190" r="10"/></g>
+      <text x="152" y="218" text-anchor="middle" class="lbl-muted" font-size="11">“Who is Chen?” Everyone hears.</text>
+      <rect x="325" y="10" width="285" height="220" rx="12" fill="var(--note-soft)" stroke="var(--line-strong)"/>
+      <text x="467" y="34" text-anchor="middle" class="lbl" font-weight="700">cloud VPC: a hotel</text>
+      <rect x="417" y="104" width="100" height="52" rx="8" fill="var(--card)" stroke="var(--note)" stroke-width="2"/>
+      <text x="467" y="126" text-anchor="middle" class="lbl" font-size="12">front desk</text>
+      <text x="467" y="143" text-anchor="middle" class="lbl-muted" font-size="10">guest register</text>
+      <g stroke="var(--note)" stroke-width="2" stroke-dasharray="3 4"><line x1="370" y1="80" x2="417" y2="112"/><line x1="565" y1="80" x2="517" y2="112"/><line x1="370" y1="190" x2="417" y2="150"/><line x1="565" y1="190" x2="517" y2="150"/></g>
+      <g fill="var(--card)" stroke="var(--ink)"><rect x="350" y="66" width="40" height="28" rx="4"/><rect x="545" y="66" width="40" height="28" rx="4"/><rect x="350" y="176" width="40" height="28" rx="4"/><rect x="545" y="176" width="40" height="28" rx="4"/></g>
+      <text x="467" y="222" text-anchor="middle" class="lbl-muted" font-size="11">Shouting stays in your room. Ask the desk.</text>
+    </svg>
+    <figcaption>In a village square, a shout reaches everybody. In a hotel, the walls stop it; you ring the front desk, which looks the guest up in its register.</figcaption>
+  </figure>
+  <p>An office LAN is a village square. If you need Chen and do not know where Chen is, you shout, and Chen shouts back. A cloud network is a hotel with thick walls. Thousands of guests from different companies share the building, so shouting is not allowed to leave your room. Instead every room has a phone to the <strong>front desk</strong>, which keeps the <strong>register</strong>: who is in which room. You do not find Chen; the desk does.</p>
+
+  <div class="teacher">
+    <h3>From the teacher</h3>
+    <p>The register is the key idea of this lesson. On a LAN the truth about “where is 10.0.1.7?” is whatever the hosts say out loud. In the cloud the truth is the provider's register, and the only way to change it is to ask the provider. Everything else in this lesson follows from that one sentence.</p>
+  </div>
+
+  <h2>What is really underneath</h2>
+  <p>Your VM's NIC is not plugged into a switch. Every frame it sends goes to software on the physical server it runs on (AWS calls the hardware behind this Nitro, Azure has its virtual filtering platform in each host, Google calls its system Andromeda). That software looks the destination up in the provider's <strong>mapping table</strong>: “private IP 10.0.1.7 in this VPC lives on physical server X”, wraps the packet, and sends it across the provider's own data centre network straight to server X. There is no shared cable and nothing to flood.</p>
+  <p>Three reasons this design has no room for broadcast:</p>
+  <ul>
+    <li><strong>Scale.</strong> A VPC can span a whole region and hold thousands of VMs on thousands of servers. Copying every broadcast to all of them would be expensive and pointless.</li>
+    <li><strong>Isolation.</strong> Many customers share the same physical servers. A frame must reach only the VM the register says it is for.</li>
+    <li><strong>The register already knows.</strong> Broadcast exists to find things you do not know. The platform knows where every address lives, so it can just answer.</li>
+  </ul>
+
+  <h2>Try the same three moves in both worlds</h2>
+  <p>Host B also holds a floating IP, <code>10.0.1.50</code>, the kind of address a failover pair shares. Press each button on the office LAN first, then switch to the cloud and compare. Change the provider to see how AWS, Azure and Google Cloud each answer ARP.</p>
+
+  <div class="lab" data-net="cloud">
+    <h3>Lab: office LAN versus cloud VPC</h3>
+    <p class="muted">Orange frames would be broadcast on a LAN. In the cloud, watch where they stop.</p>
+    <p class="no-js">On a LAN: the ARP question reaches B, C and D and C answers; a broadcast to 10.0.1.255 reaches every host; D's gratuitous ARP moves 10.0.1.50 to D immediately. In a cloud VPC: the platform answers the ARP itself (AWS with C's real MAC, Azure with 12:34:56:78:9a:bc, Google Cloud only for the gateway, because the VM has a /32 address); the broadcast is dropped; the gratuitous ARP is ignored and 10.0.1.50 still reaches B until you move it with an API call.</p>
+  </div>
+
+  <h2>How each provider behaves</h2>
+  <p>The principle is the same everywhere; the details differ, and they show up when you debug. All three drop broadcast and multicast between VMs in a normal VPC or VNet.</p>
+  <div class="wide-scroll">
+  <table class="cloud-table">
+    <tr><th></th><th>AWS VPC</th><th>Azure VNet</th><th>Google Cloud VPC</th></tr>
+    <tr><td>Broadcast</td><td>Not supported</td><td>Not supported</td><td>Not supported</td></tr>
+    <tr><td>Multicast</td><td>Not in a VPC; Transit Gateway offers a multicast feature for workloads that need it</td><td>Not supported</td><td>Not supported in a standard VPC network</td></tr>
+    <tr><td>Who answers ARP</td><td>The VPC, typically with the target's real interface MAC</td><td>The platform, with <code>12:34:56:78:9a:bc</code> for every address</td><td>The VM usually gets a <code>/32</code> address and sends everything to the gateway, so it only ARPs for the gateway</td></tr>
+    <tr><td>Reserved addresses per subnet</td><td>5: network, <code>.1</code> router, <code>.2</code> DNS, <code>.3</code> future use, last (broadcast)</td><td>5: network, <code>.1</code> gateway, <code>.2</code> and <code>.3</code> for Azure DNS, last (broadcast)</td><td>4: network, <code>.1</code> gateway, second-to-last, last (broadcast)</td></tr>
+    <tr><td>VM that forwards traffic (NAT, firewall)</td><td>Turn off <em>source/destination check</em> on the ENI</td><td>Turn on <em>IP forwarding</em> on the NIC</td><td>Enable <em>IP forwarding</em> (<code>canIpForward</code>) on the VM</td></tr>
+  </table>
+  </div>
+  <p class="muted">Look again at the reserved-addresses row: every provider still reserves the subnet's broadcast address, even though broadcast does not work. It keeps subnet maths identical to what tools and operating systems expect. Providers add features over time, so check the current documentation before you rely on a “not supported”.</p>
+
+  <h2>What breaks, and what to use instead</h2>
+  <table>
+    <tr><th>Works on a LAN because of…</th><th>In the cloud</th><th>Use instead</th></tr>
+    <tr><td>keepalived / VRRP: multicast heartbeats and a gratuitous ARP to move a floating IP</td><td>Heartbeats are dropped, and the gratuitous ARP is ignored</td><td>A managed or internal load balancer; or keepalived with <code>unicast_peer</code> plus a script that moves the IP through the provider API</td></tr>
+    <tr><td>Running your own DHCP server</td><td>The platform's DHCP hands out addresses; your server's broadcasts go nowhere</td><td>Set addresses through the provider (static private IP on the interface)</td></tr>
+    <tr><td>Discovery by shouting (NetBIOS, some licence servers, game servers, old cluster software)</td><td>Peers never hear each other</td><td>DNS, a service registry, or a static list of peer addresses</td></tr>
+    <tr><td>Multicast feeds (market data, some media and cluster protocols)</td><td>No delivery</td><td>AWS Transit Gateway multicast, an overlay network you run yourself where the provider allows it, or a unicast/pub-sub design</td></tr>
+  </table>
+
+  <div class="engineer">
+    <h3>From the engineer</h3>
+    <p>When a team “lifts and shifts” a pair of servers that fail over on-premises, this is the first thing that breaks, and it fails quietly: both nodes think they are primary because they cannot hear each other's heartbeats. Ask “how does this cluster find its peers and move its IP?” in the design review, not during the outage. You can see the platform's hand from inside any VM:</p>
+<pre><code>ip neigh        # on Azure, every neighbour shows 12:34:56:78:9a:bc
+ip -br addr     # on Google Cloud, the address is usually a /32
+ip route        # ...with the whole subnet reached via the gateway</code></pre>
+  </div>
+
+  <h2>Before you add a second network interface</h2>
+  <p>This is where many people first meet these ideas. Adding a NIC feels like plugging in a second cable, and in the cloud it comes with rules:</p>
+  <table>
+    <tr><th></th><th>AWS (ENI)</th><th>Azure (NIC)</th><th>Google Cloud</th></tr>
+    <tr><td>Where it can connect</td><td>A subnet in the same Availability Zone as the instance, normally in the same VPC</td><td>Any subnet in the same VNet as the VM's first NIC</td><td>Each interface in a <em>different</em> VPC network</td></tr>
+    <tr><td>When you can add it</td><td>While the instance runs (hot attach) or at launch</td><td>With the VM stopped (deallocated)</td><td>Normally when the VM is created</td></tr>
+    <tr><td>How many</td><td colspan="3">Limited by instance type or VM size: check the limit for the size you use before designing around extra NICs</td></tr>
+  </table>
+  <p>Then the part that bites. The second NIC is in a different subnet, so it has its own gateway, but your VM has only one <strong>default route</strong>, through the first NIC. A request that arrives on the second NIC gets its reply sent out of the first one, with a source address that does not belong to that interface. The platform drops it as spoofed. Ping to the new address “just doesn’t work”.</p>
+  <p>The fix is <strong>policy-based routing</strong> inside the VM: “replies from the second address leave by the second NIC”. Some provider images set this up for you (Amazon Linux does it with its network utilities); on others, you add an <code>ip rule</code> and a second route table yourself, or configure it in Netplan (<a href="05-netplan.html">lesson 5</a> shows the YAML). Keep the broadcast lesson in mind too: the two NICs are in two broadcast domains. Nothing on one subnet will “see” the other except through a router.</p>
+
+  <div class="hand">
+    <h3>Do it by hand</h3>
+    <p>A team moves two HAProxy VMs to AWS. On-premises, keepalived sent VRRP heartbeats to <code>224.0.0.18</code> and moved the shared IP <code>10.0.1.50</code> with a gratuitous ARP. (1) What happens to the heartbeats? (2) If node 1 dies, does <code>10.0.1.50</code> move? (3) Give two ways to make it work.</p>
+    <details><summary>Show answer</summary><p>(1) They are multicast, so the VPC drops them. Each node hears nothing from its peer and both decide they are primary (“split brain”). (2) No. Node 2's gratuitous ARP is ignored; the VPC's register still maps <code>10.0.1.50</code> to node 1's ENI, so traffic goes to a dead VM. (3) Put both nodes behind a Network Load Balancer and drop the floating IP; or switch keepalived to <code>unicast_peer</code> and have its failover script call the EC2 API to reassign <code>10.0.1.50</code> to node 2's ENI (or update a route table entry). The script needs IAM permission, and the move takes seconds, not milliseconds.</p></details>
+  </div>
+
+  <h2>Key takeaways</h2>
+  <ul>
+    <li>A cloud subnet looks like a LAN, but frames are delivered by host software using the provider's mapping table, not by a switch.</li>
+    <li>AWS, Azure and Google Cloud drop broadcast and multicast between VMs, and the platform answers ARP itself.</li>
+    <li>On a LAN, hosts announce the truth; in the cloud, the provider's register is the truth, and you change it through the API.</li>
+    <li>Failover with gratuitous ARP, VRRP multicast, your own DHCP and broadcast discovery all need a cloud replacement.</li>
+    <li>A second NIC needs a subnet in the right place, possibly a stopped VM, and policy routing so replies leave by the interface they came in on.</li>
+  </ul>
+
+  <h2>Where next</h2>
+  <p>So far every network has been one flat room. Real networks share cables between several rooms at once, and that is the next lesson: <a href="04-vlans.html">VLANs</a>. For the address and routing side of the story, <a href="../02-addressing-and-routing.html">Addresses, subnets and routes</a> in the main course picks up where this lesson leaves off.</p>
+
+  <section id="quiz"></section>
+</main>
+<script type="application/json" id="quiz-data">
+[
+ {"q":"A VM in an AWS VPC sends a broadcast to its subnet's broadcast address. What happens?","options":["Every VM in the subnet receives it","The VPC drops it","Only VMs in the same Availability Zone receive it"],"answer":1,"why":"AWS, Azure and Google Cloud do not deliver broadcast between VMs. The frames never leave the host software."},
+ {"q":"On Azure, ip neigh shows every neighbour with the MAC 12:34:56:78:9a:bc. What does that mean?","options":["The ARP cache is corrupt","Azure's platform answers ARP with one placeholder MAC and delivers frames by its own mapping","All the VMs are on the same physical server"],"answer":1,"why":"Azure answers every ARP request itself with the same MAC. Delivery is decided by the host software using the provider's mapping, not by the MAC."},
+ {"q":"Why does a gratuitous ARP not move a floating IP in the cloud?","options":["Gratuitous ARP is too slow","The provider's mapping table decides where an IP is delivered, and it changes only through the API","It does move it, but only after five minutes"],"answer":1,"why":"On a LAN, hosts believe what they hear. In a VPC the register is the truth; to move an IP you reassign it with an API call or use a load balancer."},
+ {"q":"You attach a second NIC in another subnet. Traffic to its address arrives, but replies never reach the client. Most likely cause?","options":["The NIC has the wrong MAC","Replies leave by the default route on the first NIC with the second NIC's source address, and are dropped","Broadcast is disabled"],"answer":1,"why":"One default route sends replies out of the wrong interface. Add policy-based routing so replies from the second address use the second NIC."},
+ {"q":"Even though broadcast does not work, why do cloud subnets still reserve the last address?","options":["For the load balancer","To keep subnet maths the same as operating systems and tools expect","For IPv6"],"answer":1,"why":"The last address is the subnet's broadcast address by definition. Providers reserve it so nothing is assigned an address that systems treat specially."}
+]
+</script>
+<script src="lessons.js"></script>
+<script src="../../course.js"></script>
+<script src="link-host.js"></script>
+</body>
+</html>

@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Link and host networking · Networking fundamentals</title>
+<meta name="description" content="Short, visual lessons on the network below the IP layer and inside the host: NICs, MAC addresses, broadcast and ARP, why clouds drop broadcast, VLANs, Netplan and KVM host networking.">
+<link rel="stylesheet" href="../../style.css">
+<link rel="stylesheet" href="link-host.css"></head>
+<body data-page="index"><main>
+<span class="tag">Networking fundamentals / start here · 6 lessons, about 15 minutes each</span>
+<h1>Link and host networking</h1>
+<p class="lead">The network ideas you bump into the moment you add a network interface, put a server on a VLAN, edit a Netplan file or run VMs on a KVM host. Small lessons, one idea each, with something to play with in every one. No networking background needed.</p>
+
+<div class="teacher">
+  <h3>From the teacher</h3>
+  <p>Cloud consoles and config files hide the network behind tidy words: interface, VLAN, bridge, gateway. Each of those words is an old, simple idea. We will learn them the way they were invented, starting from one card in one machine and ending inside a server full of virtual machines.</p>
+</div>
+
+<h2>The whole journey on one page</h2>
+<p>This is the path a frame takes from an app in a VM to the network. Each lesson zooms into one box. Click a box.</p>
+<div class="lab" data-net="map">
+  <h3>Journey of a frame</h3>
+  <p class="muted">The green chip is your data, changing shape as it passes each box.</p>
+  <div class="no-js"><p>App in a VM → the VM's NIC (lessons 1 and 6) → a bridge on the host (lesson 6) → the host firewall (lesson 6) → a VLAN tag (lesson 4) → the switch or cloud fabric (lessons 2 and 3). Netplan (lesson 5) configures the host side.</p></div>
+</div>
+
+<div class="engineer">
+  <h3>From the engineer</h3>
+  <p>When a VM or server “has no network”, the cause is usually at this level: a tag the switch port does not allow, an address left on a NIC that should be a bridge port, a firewall rule on the host, or a cloud that silently ignores a gratuitous ARP. These lessons teach you to check each hop.</p>
+</div>
+
+<h2>Lessons</h2>
+<ol class="lessons" id="lessons"></ol>
+<noscript><p>JavaScript enables the interactive labs, quizzes and saved progress. Every explanation still reads without it:</p><ol>
+<li><a href="01-nic-and-mac.html">The network card and its MAC address</a></li>
+<li><a href="02-unicast-broadcast-multicast.html">One, everyone, or a club: unicast, broadcast and multicast</a></li>
+<li><a href="03-broadcast-in-the-cloud.html">Why the cloud has no broadcast</a></li>
+<li><a href="04-vlans.html">VLANs: two networks on one cable</a></li>
+<li><a href="05-netplan.html">Netplan: describing a host's network in YAML</a></li>
+<li><a href="06-kvm-host-networking.html">KVM hosts: bridges, the host firewall and load balancing</a></li></ol></noscript>
+
+<h2>How each lesson works</h2>
+<div class="grid3">
+  <article class="card"><h3>Picture first</h3><p>An everyday analogy: names on desks, a school loudspeaker, a hotel front desk, flats in one building.</p></article>
+  <article class="card"><h3>Then the lab</h3><p>Send a frame, flood a switch, tag a VLAN, build a Netplan file, follow a packet through a KVM host. Predict first, then check.</p></article>
+  <article class="card"><h3>Then the reality</h3><p>What Linux, AWS, Azure and Google Cloud actually do, the commands to see it, a by-hand exercise and a short quiz.</p></article>
+</div>
+
+<h2>Then continue</h2>
+<p>This sub-course sits underneath the main <a href="../index.html">Networking fundamentals</a> course, which picks up at the IP layer: <a href="../01-follow-the-packet.html">Follow the packet</a>, then addresses and routes, DNS, TLS and load balancing.</p>
+</main><script src="lessons.js"></script><script src="../../course.js"></script><script src="link-host.js"></script></body></html>

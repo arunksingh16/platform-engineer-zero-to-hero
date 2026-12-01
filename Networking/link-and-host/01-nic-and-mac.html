@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>1. The network card and its MAC address · Link and host networking</title>
+<meta name="description" content="What a network interface is, what a MAC address is for, and how a switch learns where every device sits, with a live switch you can send frames through.">
+<link rel="stylesheet" href="../../style.css">
+<link rel="stylesheet" href="link-host.css">
+</head>
+<body data-lesson="1">
+<main>
+  <span class="tag">Link and host networking · Lesson 1</span>
+  <h1>The network card and its MAC address</h1>
+  <p class="lead">Every time you attach a “network interface” to a VM in the cloud, you are doing the software version of plugging a network card into a computer. Before routes, subnets and security groups, there is this one small thing: a card with a name. This lesson is about that name, and about the box that uses it to deliver frames.</p>
+
+  <div class="goal">
+    <h3>By the end you can…</h3>
+    Say what a NIC and a MAC address are, read the two halves of a MAC, explain what a switch does with the MAC addresses it sees, and predict when a switch floods a frame to every port.
+  </div>
+
+  <h2>Picture it: names on the desks</h2>
+  <figure class="illustration">
+    <svg viewBox="0 0 620 250" role="img" aria-label="A classroom: four desks, each with a name card. A note with a name on it is passed to the right desk.">
+      <rect x="20" y="20" width="580" height="210" rx="14" fill="var(--signal-soft)" stroke="var(--line-strong)"/>
+      <text x="40" y="46" class="lbl-muted" font-size="12">one classroom = one local network</text>
+      <g font-size="13">
+        <rect x="60" y="80" width="110" height="50" rx="8" fill="var(--card)" stroke="var(--ink)"/><text x="115" y="110" text-anchor="middle" class="lbl">Asha</text>
+        <rect x="450" y="80" width="110" height="50" rx="8" fill="var(--card)" stroke="var(--ink)"/><text x="505" y="110" text-anchor="middle" class="lbl">Ben</text>
+        <rect x="60" y="160" width="110" height="50" rx="8" fill="var(--card)" stroke="var(--ink)"/><text x="115" y="190" text-anchor="middle" class="lbl">Chen</text>
+        <rect x="450" y="160" width="110" height="50" rx="8" fill="var(--card)" stroke="var(--ink)"/><text x="505" y="190" text-anchor="middle" class="lbl">Dami</text>
+        <rect x="255" y="125" width="110" height="44" rx="8" fill="var(--paper)" stroke="var(--ink)"/><text x="310" y="152" text-anchor="middle" class="lbl">teacher</text>
+      </g>
+      <g class="note-pass" transform="translate(310 115)">
+        <rect x="-36" y="-12" width="72" height="24" rx="4" fill="var(--grad)"/>
+        <text x="0" y="5" text-anchor="middle" font-size="11" fill="var(--card)" font-weight="700">to: Dami</text>
+      </g>
+    </svg>
+    <figcaption>Asha writes “to: Dami” on a note. The teacher in the middle passes it on. The name on the desk is the MAC address; the teacher is the switch.</figcaption>
+  </figure>
+  <p>Think of one classroom. Every desk has a name card. When Asha wants to pass a note to Dami, she writes “to: Dami” on the outside and hands it to the teacher, who carries it to the right desk. Dami reads the name on the outside and opens it. If the note landed on Ben's desk by mistake, Ben would see “to: Dami” and ignore it.</p>
+  <p>A local network works the same way. The <strong>network interface card (NIC)</strong> is the desk. Its <strong>MAC address</strong> is the name card. The <strong>switch</strong> is the teacher. The note is a <strong>frame</strong>.</p>
+
+  <div class="teacher">
+    <h3>From the teacher</h3>
+    <p>Notice what the name card does <em>not</em> do: it says nothing about which school Dami is in or how to reach another school. A MAC address only works inside one room. Getting between rooms (networks) is the job of IP addresses and routers, which the main course covers in <a href="../02-addressing-and-routing.html">Addresses, subnets and routes</a>. Keep the two apart in your head and half of networking gets easier.</p>
+  </div>
+
+  <h2>The network interface</h2>
+  <p>A NIC is whatever connects a computer to one network. On a laptop it is a Wi-Fi chip; on a server, a card with a cable port. The operating system shows each one as an <strong>interface</strong> with a short name such as <code>eth0</code>, <code>ens5</code> or <code>Ethernet 2</code>.</p>
+  <p>In the cloud there is no card you can touch, but the idea is the same and it is a real resource you can see in the console: an <strong>elastic network interface (ENI)</strong> on AWS, a <strong>network interface (NIC)</strong> on Azure, a <strong>network interface</strong> (<code>nic0</code>, <code>nic1</code>) on Google Cloud. Each one connects the VM to one subnet, and each one has its own MAC address.</p>
+
+  <h2>The MAC address</h2>
+  <p>A MAC address is 48 bits, written as six pairs of hex digits. It has two halves:</p>
+  <div class="mac-split" aria-label="MAC address 3c:22:fb:7a:10:4e split into a manufacturer half and a device half">
+    <span class="oui">3c:22:fb<small>who made it (OUI)</small></span><span class="nic">7a:10:4e<small>this particular card</small></span>
+  </div>
+  <ul>
+    <li><strong>The first half</strong> is the Organisationally Unique Identifier, bought by the manufacturer from the IEEE. Look it up and you learn who made the card.</li>
+    <li><strong>The second half</strong> is a serial number the manufacturer picks, so that no two cards should ever share an address.</li>
+    <li><strong>Two bits in the first byte are special.</strong> The lowest bit means “this is a group address” (multicast or broadcast, next lesson). The second-lowest bit means “locally administered”: someone set this address in software instead of burning it in at the factory. That is why so many virtual MACs start with <code>02</code>: <code>0000 0010</code> in binary has exactly that bit set.</li>
+  </ul>
+  <p>A frame carries two MAC addresses: <strong>destination first, then source</strong>, then a type field, the data, and a checksum. Destination comes first on purpose: a NIC can read the first six bytes and decide “not mine” before the rest of the frame has even arrived.</p>
+
+  <h2>How a switch learns</h2>
+  <p>A switch starts knowing nothing. It builds a table of <em>which MAC lives behind which port</em> with two simple rules:</p>
+  <ol>
+    <li><strong>Learn from the sender.</strong> When a frame arrives on port 1 from <code>…:aa</code>, write down “<code>…:aa</code> is on port 1”.</li>
+    <li><strong>Forward by the receiver.</strong> If the destination MAC is in the table, send the frame out of that one port. If it is not, send a copy out of <em>every</em> other port and let the NICs sort it out. This is called <strong>flooding</strong>.</li>
+  </ol>
+  <p>Try it. Send A to D first, then D to A, then A to D again. Predict before each click: how many copies will the switch send?</p>
+
+  <div class="lab" data-net="switch">
+    <h3>Lab: a switch that learns</h3>
+    <p class="muted">Green frames are going to one known port. Orange frames are a flood.</p>
+    <p class="no-js">A sends to D with an empty table: the switch learns “…:aa on port 1”, does not know D yet, and floods three copies. B and C drop theirs; D accepts. D replies to A: the switch learns “…:dd on port 4” and, since it already knows A, sends one copy to port 1. From now on A and D talk with one copy per frame.</p>
+  </div>
+
+  <p>Three things to notice:</p>
+  <ul>
+    <li><strong>Flooding is normal, and brief.</strong> The first frame to a stranger floods. The reply teaches the switch, and from then on traffic goes only where it should.</li>
+    <li><strong>The NIC does the filtering.</strong> In a flood, B and C still receive the frame. Their NICs compare the destination MAC with their own and drop it, usually in hardware, without bothering the CPU.</li>
+    <li><strong>Tables forget.</strong> Real switches age out entries after a few minutes of silence (300 seconds is a common default), so a device that moves to another port is found again by flooding.</li>
+  </ul>
+
+  <div class="engineer">
+    <h3>From the engineer</h3>
+    <p>You will look at interfaces and MACs on Linux far more often than you configure a switch. Two commands cover most of it:</p>
+<pre><code>ip -br link        # every interface, its state and its MAC
+ip -br addr        # the same, with the IP addresses on each
+
+# on an AWS VM with two ENIs you might see:
+# ens5   UP   0a:1b:2c:3d:4e:5f   (primary)
+# ens6   UP   0a:9f:8e:7d:6c:5b   (the one you just attached)</code></pre>
+    <p>In the cloud, the MAC belongs to the <em>interface resource</em>, not to the VM. Detach an AWS ENI and attach it to another instance and its MAC and private IPs go with it, which is exactly why people move ENIs during failover. Do not treat a MAC as security, either. It is trivial to change in software. Cloud platforms protect you by dropping frames whose source does not match the interface they assigned, which is also why tricks that work on a home network can quietly fail in a VPC (lesson 3).</p>
+  </div>
+
+  <div class="hand">
+    <h3>Do it by hand</h3>
+    <p>A four-port switch has this table: <code>…:aa → port 1</code>, <code>…:cc → port 3</code>. (1) B (<code>…:bb</code>, port 2) sends a frame to C. How many copies does the switch send, and what does it add to the table? (2) Next, C sends to D (<code>…:dd</code>, port 4). How many copies? (3) Is <code>06:00:00:12:34:56</code> a factory-assigned address?</p>
+    <details><summary>Show answer</summary><p>(1) One copy, out of port 3, because C is known. It learns <code>…:bb → port 2</code>. (2) D is unknown, so the switch floods: three copies, out of ports 1, 2 and 4. It already knew C, so the table gains nothing new. (3) No. <code>06</code> is <code>0000 0110</code>: the second-lowest bit is set, so it is locally administered, set by software (a hypervisor, a container runtime, or a person).</p></details>
+  </div>
+
+  <h2>Key takeaways</h2>
+  <ul>
+    <li>A NIC connects a machine to one network. In the cloud it is a resource (ENI, NIC, network interface) with its own MAC and IPs.</li>
+    <li>A MAC address names a NIC inside one local network only. Routers do not carry it from network to network.</li>
+    <li>A switch learns source MACs and forwards by destination MAC. Unknown destinations are flooded; the wrong NICs simply drop them.</li>
+    <li>Frames are addressed destination first, so a NIC can ignore what is not for it almost instantly.</li>
+  </ul>
+
+  <section id="quiz"></section>
+</main>
+<script type="application/json" id="quiz-data">
+[
+ {"q":"A switch receives a frame from port 2 whose destination MAC is not in its table. What does it do?","options":["Drops the frame","Sends a copy out of every port except port 2","Sends it back out of port 2"],"answer":1,"why":"Unknown destinations are flooded to every other port. The correct NIC accepts it; the rest drop it. The reply then teaches the switch."},
+ {"q":"Where does a switch learn that a MAC address lives on a port?","options":["From the source MAC of frames arriving on that port","From the destination MAC of frames it forwards","From a list the administrator types in"],"answer":0,"why":"Every frame announces its sender. The switch writes down “this source MAC came in on this port”."},
+ {"q":"You detach an AWS ENI from one instance and attach it to another. What happens to its MAC address?","options":["It moves with the ENI","AWS assigns a new one","It becomes the MAC of the new instance's primary interface"],"answer":0,"why":"The MAC (and the private IPs) belong to the interface resource, not the VM. That is what makes moving an ENI a failover tool."},
+ {"q":"Why can a MAC address not get a packet from one network to another?","options":["MAC addresses are too short","It only identifies a NIC inside one local network; routers forward by IP address","Routers block all frames with MAC addresses"],"answer":1,"why":"A MAC is a name inside one room. Crossing to another network is done by IP addresses and routers, and each hop builds a new frame with new MACs."}
+]
+</script>
+<script src="lessons.js"></script>
+<script src="../../course.js"></script>
+<script src="link-host.js"></script>
+</body>
+</html>
