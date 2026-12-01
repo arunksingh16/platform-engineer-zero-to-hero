@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>5. Netplan: describing a host's network in YAML · Link and host networking</title>
+<meta name="description" content="What Netplan is, how it turns one YAML file into NICs, VLANs, bridges, addresses and routes on Ubuntu, and how to change it safely with netplan try.">
+<link rel="stylesheet" href="../../style.css">
+<link rel="stylesheet" href="link-host.css">
+</head>
+<body data-lesson="5">
+<main>
+  <span class="tag">Link and host networking · Lesson 5</span>
+  <h1>Netplan: describing a host's network in YAML</h1>
+  <p class="lead">So far we have created interfaces with <code>ip</code> commands. They work instantly and vanish at the next reboot. A real server needs its NICs, VLANs, bridges, addresses and routes written down somewhere, so they come back every time it boots. On Ubuntu, that somewhere is Netplan.</p>
+
+  <div class="goal">
+    <h3>By the end you can…</h3>
+    Say what Netplan is and what it is not, read and write a Netplan file for a static address, a VLAN, a bridge and a second NIC, and change a remote server's network without locking yourself out.
+  </div>
+
+  <h2>Picture it: an architect's drawing</h2>
+  <figure class="illustration">
+    <svg viewBox="0 0 620 200" role="img" aria-label="A YAML drawing goes to Netplan, which hands instructions to either systemd-networkd or NetworkManager, which configure the kernel's interfaces.">
+      <g font-size="12">
+        <rect x="10" y="60" width="120" height="80" rx="8" fill="var(--card)" stroke="var(--ink)"/>
+        <text x="70" y="92" text-anchor="middle" class="lbl" font-weight="700">YAML</text>
+        <text x="70" y="112" text-anchor="middle" class="lbl-muted">/etc/netplan/</text>
+        <rect x="170" y="60" width="120" height="80" rx="8" fill="var(--signal-soft)" stroke="var(--signal)" stroke-width="2"/>
+        <text x="230" y="96" text-anchor="middle" class="lbl" font-weight="700">netplan</text>
+        <text x="230" y="114" text-anchor="middle" class="lbl-muted">translates</text>
+        <rect x="330" y="20" width="140" height="60" rx="8" fill="var(--card)" stroke="var(--line-strong)"/>
+        <text x="400" y="46" text-anchor="middle" class="lbl">systemd-networkd</text>
+        <text x="400" y="64" text-anchor="middle" class="lbl-muted">servers</text>
+        <rect x="330" y="120" width="140" height="60" rx="8" fill="var(--card)" stroke="var(--line-strong)"/>
+        <text x="400" y="146" text-anchor="middle" class="lbl">NetworkManager</text>
+        <text x="400" y="164" text-anchor="middle" class="lbl-muted">desktops</text>
+        <rect x="510" y="60" width="100" height="80" rx="8" fill="var(--note-soft)" stroke="var(--note)"/>
+        <text x="560" y="96" text-anchor="middle" class="lbl" font-weight="700">kernel</text>
+        <text x="560" y="114" text-anchor="middle" class="lbl-muted">eth0, br0…</text>
+      </g>
+      <g stroke="var(--line-strong)" stroke-width="2" fill="none"><path d="M130 100H170"/><path d="M290 90L330 52"/><path d="M290 110L330 150"/><path d="M470 50L510 88"/><path d="M470 150L510 112"/></g>
+    </svg>
+    <figcaption>You draw the plan. Netplan hands it to a builder. The builder creates the interfaces in the kernel.</figcaption>
+  </figure>
+  <p>An architect does not lay bricks. They draw what the house should look like and hand it to a builder. <strong>Netplan is the drawing</strong>: a YAML file saying “eth0 gets this address, there is a VLAN 10 on it, there is a bridge called br0”. Netplan itself does not configure anything. It translates the drawing for a <strong>renderer</strong>, which does the building: <code>systemd-networkd</code> on servers, <code>NetworkManager</code> on desktops.</p>
+
+  <div class="teacher">
+    <h3>From the teacher</h3>
+    <p>Netplan is <em>declarative</em>: you describe the end state, not the steps. That is the same idea as Kubernetes manifests and Terraform. If you already know one of those, you already know how to think about Netplan.</p>
+  </div>
+
+  <h2>The shape of a Netplan file</h2>
+  <p>Files live in <code>/etc/netplan/</code> and are read in name order; a later file can override an earlier one. Every file starts with the same three lines, then lists interfaces by kind:</p>
+<pre><code>network:
+  version: 2
+  renderer: networkd        # or NetworkManager
+  ethernets:                # physical NICs
+    eth0:
+      dhcp4: true
+  vlans:      {}            # VLAN sub-interfaces (lesson 4)
+  bridges:    {}            # software switches, e.g. for VMs (lesson 6)
+  bonds:      {}            # several NICs acting as one, for redundancy</code></pre>
+  <p>Indentation matters, as in all YAML. Use spaces, never tabs.</p>
+
+  <h2>Build one</h2>
+  <p>Turn the options on and off. The YAML on the left changes, the picture shows the interfaces it would create, and below is what <code>ip -br addr</code> would print after you apply it.</p>
+
+  <div class="lab" data-net="netplan">
+    <h3>Lab: from YAML to interfaces</h3>
+    <p class="muted">Predict first: when you put eth0 in a bridge, which interface ends up with the address?</p>
+    <div class="no-js">
+<pre><code>network:
+  version: 2
+  renderer: networkd
+  ethernets:
+    eth0:
+      dhcp4: false   # the address moves to br0
+  bridges:
+    br0:
+      interfaces: [eth0]
+      dhcp4: true
+  vlans:
+    eth0.10:
+      id: 10
+      link: eth0
+      addresses: [10.10.0.5/24]</code></pre>
+    <p>With a bridge, eth0 becomes a switch port with no address and the host's address moves to br0. The VLAN interface eth0.10 carries tag 10 on the same cable.</p></div>
+  </div>
+
+  <h2>Applying a change without locking yourself out</h2>
+  <p>Changing the network of a machine you are connected to over that network is like sawing the branch you sit on. Netplan has a safety rope:</p>
+  <table>
+    <tr><th>Command</th><th>What it does</th></tr>
+    <tr><td><code>sudo netplan generate</code></td><td>Checks the YAML and writes the renderer's config under <code>/run</code>. Nothing changes on the network yet. Good for catching typos.</td></tr>
+    <tr><td><code>sudo netplan try</code></td><td>Applies the change, then waits. If you do not press Enter within 120 seconds (for example because you just lost your SSH session), it rolls back.</td></tr>
+    <tr><td><code>sudo netplan apply</code></td><td>Applies for real. No rollback.</td></tr>
+    <tr><td><code>netplan get</code></td><td>Prints the merged configuration from all files.</td></tr>
+    <tr><td><code>netplan status</code></td><td>On newer releases, shows the live state of every interface next to what Netplan expected.</td></tr>
+  </table>
+
+  <h2>Netplan and the cloud</h2>
+  <p>On an Ubuntu cloud VM you will usually find <code>/etc/netplan/50-cloud-init.yaml</code>. <strong>cloud-init</strong> wrote it from the provider's metadata at first boot, typically DHCP on the primary NIC, matched by MAC address. Do not edit it: cloud-init may rewrite it. Add your own file with a higher number, such as <code>60-extra.yaml</code>, or turn off cloud-init's network handling if you take over completely.</p>
+  <p>Remember the second NIC from lesson 3, whose replies left by the wrong interface? This is the Netplan fix, a separate route table for traffic from the second address:</p>
+<pre><code>network:
+  version: 2
+  ethernets:
+    eth1:
+      addresses: [10.0.2.10/24]
+      routes:
+        - to: default
+          via: 10.0.2.1
+          table: 101           # a second route table, used only by the rule below
+      routing-policy:
+        - from: 10.0.2.10
+          table: 101           # "replies from 10.0.2.10 use table 101"</code></pre>
+
+  <div class="engineer">
+    <h3>From the engineer</h3>
+    <p>Netplan is Ubuntu's tool. On RHEL, Rocky and Fedora you use NetworkManager directly (<code>nmcli</code>); older Debian uses <code>/etc/network/interfaces</code>. The ideas (NICs, VLANs, bridges, routes) are identical; only the file format changes. Whichever you meet, the checks afterwards are the same:</p>
+<pre><code>ip -br addr                     # did every interface get the address you meant?
+ip route; ip rule                # default route, and any policy rules
+networkctl status eth0           # systemd-networkd's view of one interface
+resolvectl status                # which DNS servers each interface uses
+journalctl -u systemd-networkd -b   # why something failed at boot</code></pre>
+    <p>Two habits save outages: always use <code>netplan try</code> on a remote machine, and know how to reach the console (cloud serial console, iDRAC/iLO, the hypervisor's VNC) before you change a server's network. Netplan also warns when a file is readable by everyone; set files to <code>600</code>, since they can hold Wi-Fi or VPN secrets.</p>
+  </div>
+
+  <div class="hand">
+    <h3>Do it by hand</h3>
+    <p>Write a Netplan file for a server whose NIC <code>eth0</code> should get <code>192.168.1.10/24</code> with gateway <code>192.168.1.1</code>, plus a VLAN 20 interface with <code>10.20.0.10/24</code>. Then say which command you would run over SSH to apply it.</p>
+    <details><summary>Show answer</summary>
+<pre><code>network:
+  version: 2
+  renderer: networkd
+  ethernets:
+    eth0:
+      addresses: [192.168.1.10/24]
+      routes:
+        - to: default
+          via: 192.168.1.1
+  vlans:
+    eth0.20:
+      id: 20
+      link: eth0
+      addresses: [10.20.0.10/24]</code></pre>
+    <p>Run <code>sudo netplan generate</code> to check it, then <code>sudo netplan try</code> and press Enter only once you have confirmed you can still reach the server, for example by opening a second SSH session. The switch port must be a trunk that allows VLAN 20.</p></details>
+  </div>
+
+  <h2>Key takeaways</h2>
+  <ul>
+    <li>Netplan is a YAML description of a host's network. It translates the file for systemd-networkd or NetworkManager, which do the work.</li>
+    <li>Files in <code>/etc/netplan/</code> list <code>ethernets</code>, <code>vlans</code>, <code>bridges</code> and <code>bonds</code>, each with addresses and routes.</li>
+    <li>Putting a NIC in a bridge moves the host's address to the bridge.</li>
+    <li>Use <code>netplan try</code> on remote machines: it rolls back if you lose access.</li>
+    <li>On cloud VMs, leave cloud-init's file alone and add your own.</li>
+  </ul>
+
+  <section id="quiz"></section>
+</main>
+<script type="application/json" id="quiz-data">
+[
+ {"q":"What does Netplan actually do?","options":["It is a network daemon that configures interfaces itself","It reads YAML and generates configuration for a renderer such as systemd-networkd or NetworkManager","It replaces the ip command"],"answer":1,"why":"Netplan is a translator. The renderer creates and manages the interfaces."},
+ {"q":"You are connected over SSH and want to change the server's address. Which command is safest?","options":["sudo netplan apply","sudo netplan try","sudo reboot"],"answer":1,"why":"netplan try rolls the change back after a timeout unless you confirm, so a mistake does not leave you locked out."},
+ {"q":"You add eth0 to a bridge br0. Where should the host's IP address be configured?","options":["On eth0, as before","On br0","On both"],"answer":1,"why":"Once eth0 is a bridge port it is just a cable into the software switch. The host joins the network through br0, so the address goes there."},
+ {"q":"On an Ubuntu cloud VM you want to add a VLAN. Where do you put it?","options":["Edit 50-cloud-init.yaml","In a new file such as /etc/netplan/60-vlan.yaml","In /etc/network/interfaces"],"answer":1,"why":"cloud-init owns its file and may rewrite it. Your own file with a higher number is merged on top."}
+]
+</script>
+<script src="lessons.js"></script>
+<script src="../../course.js"></script>
+<script src="link-host.js"></script>
+</body>
+</html>

@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>6. KVM hosts: bridges, the host firewall and load balancing · Link and host networking</title>
+<meta name="description" content="What KVM is, how a virtual machine's NIC reaches the network through tap devices and bridges, where the host firewall, NAT and load balancers sit, and the commands to inspect all of it.">
+<link rel="stylesheet" href="../../style.css">
+<link rel="stylesheet" href="link-host.css">
+</head>
+<body data-lesson="6">
+<main>
+  <span class="tag">Link and host networking · Lesson 6</span>
+  <h1>KVM hosts: bridges, the host firewall and load balancing</h1>
+  <p class="lead">Every idea in this course comes together on a virtualisation host. A VM has a NIC (lesson 1), it sits behind a software switch that floods and learns (lesson 2), the host may tag its traffic onto VLANs (lesson 4), and Netplan wires it all up (lesson 5). The cloud you use every day is this same design, run by someone else at enormous scale (lesson 3). This lesson opens the box.</p>
+
+  <div class="goal">
+    <h3>By the end you can…</h3>
+    Say what KVM, QEMU and libvirt each do, follow a packet from a VM to the outside through the tap device, bridge and host firewall, choose between NAT, bridged and port-forwarded access, explain where a load balancer fits, and use the commands to inspect each step.
+  </div>
+
+  <h2>Picture it: flats in one building</h2>
+  <figure class="illustration">
+    <svg viewBox="0 0 620 230" role="img" aria-label="A building with three flats (VMs). Each flat's door opens onto the building's corridor (the bridge). A concierge at the main entrance (the host firewall) checks everyone going in and out.">
+      <rect x="20" y="20" width="580" height="190" rx="12" fill="var(--paper)" stroke="var(--line-strong)"/>
+      <text x="40" y="44" class="lbl-muted" font-size="11">one physical server (the KVM host)</text>
+      <g stroke-width="2">
+        <rect x="50" y="60" width="110" height="60" rx="8" fill="var(--note-soft)" stroke="var(--note)"/>
+        <rect x="190" y="60" width="110" height="60" rx="8" fill="var(--note-soft)" stroke="var(--note)"/>
+        <rect x="330" y="60" width="110" height="60" rx="8" fill="var(--note-soft)" stroke="var(--note)"/>
+      </g>
+      <g font-size="12" text-anchor="middle" class="lbl"><text x="105" y="95">VM web1</text><text x="245" y="95">VM web2</text><text x="385" y="95">VM db</text></g>
+      <rect x="50" y="150" width="390" height="34" rx="6" fill="var(--signal-soft)" stroke="var(--signal)"/>
+      <text x="245" y="172" text-anchor="middle" class="lbl" font-size="12">corridor = bridge (virbr0 / br0)</text>
+      <g stroke="var(--signal)" stroke-width="3"><line x1="105" y1="120" x2="105" y2="150"/><line x1="245" y1="120" x2="245" y2="150"/><line x1="385" y1="120" x2="385" y2="150"/></g>
+      <rect x="470" y="130" width="110" height="74" rx="8" fill="var(--grad-soft)" stroke="var(--grad)" stroke-width="2"/>
+      <text x="525" y="160" text-anchor="middle" class="lbl" font-size="12">concierge</text>
+      <text x="525" y="178" text-anchor="middle" class="lbl-muted" font-size="10">host firewall + NAT</text>
+      <line x1="440" y1="167" x2="470" y2="167" stroke="var(--signal)" stroke-width="3"/>
+      <line x1="580" y1="167" x2="612" y2="167" stroke="var(--ink)" stroke-width="3"/>
+    </svg>
+    <figcaption>Each flat (VM) has its own front door (tap device) onto a shared corridor (the bridge). Anyone entering or leaving the building passes the concierge (the host's firewall and NAT).</figcaption>
+  </figure>
+  <p>Think of the physical server as a block of flats. Each VM is a flat with its own front door. The doors open onto a shared corridor, where residents can visit each other. To leave the building you pass the concierge, who checks who may go in or out and can give visitors directions to the right flat. Flats can also share one street address, with the concierge passing parcels to the right door. Keep those pieces in mind: the <strong>door</strong>, the <strong>corridor</strong>, the <strong>concierge</strong>.</p>
+
+  <h2>KVM, QEMU and libvirt</h2>
+  <table>
+    <tr><th>Piece</th><th>What it is</th><th>In the building</th></tr>
+    <tr><td><strong>KVM</strong></td><td>Kernel-based Virtual Machine: a module in the Linux kernel that uses the CPU's virtualisation features (Intel VT-x, AMD-V) to run VMs at near-native speed. It turns Linux itself into the hypervisor.</td><td>The building's structure</td></tr>
+    <tr><td><strong>QEMU</strong></td><td>The program that runs each VM and provides its virtual hardware, including the network card. The fast, paravirtual card is <strong>virtio-net</strong>: the guest knows it is virtual and cooperates.</td><td>The fittings in each flat</td></tr>
+    <tr><td><strong>libvirt</strong></td><td>The management layer: <code>virsh</code>, virt-manager, and the tools that create VMs, virtual networks, bridges and the firewall rules for them.</td><td>The building manager</td></tr>
+  </table>
+  <p>This is not just a home-lab topic. Google Compute Engine runs on KVM, AWS's Nitro hypervisor is based on KVM, and OpenStack and Proxmox use it. (Azure runs on Hyper-V, with the same ideas under different names.)</p>
+
+  <h2>How a VM's NIC reaches the network</h2>
+  <ol>
+    <li><strong>Inside the VM</strong> the guest sees <code>eth0</code>, a virtio-net card with a MAC address.</li>
+    <li><strong>On the host</strong> that card is a <strong>tap device</strong>, usually named <code>vnet0</code>, <code>vnet1</code>…: whatever the VM sends comes out of it, and whatever is written to it goes into the VM. It is the flat's front door.</li>
+    <li>The tap device is plugged into a <strong>Linux bridge</strong>, a software switch that learns MACs and floods like lesson 1's switch. It is the corridor.</li>
+  </ol>
+  <p>What the bridge connects to decides how the VM reaches the world. The two common choices:</p>
+  <table>
+    <tr><th></th><th>NAT network (libvirt default)</th><th>Bridged network</th></tr>
+    <tr><td>Bridge</td><td><code>virbr0</code>, 192.168.122.0/24, with the host at .1</td><td><code>br0</code>, with the host's physical NIC as one of its ports</td></tr>
+    <tr><td>VM's address</td><td>Private, from libvirt's dnsmasq DHCP</td><td>A real address on your LAN, from the LAN's DHCP or static</td></tr>
+    <tr><td>Reachable from outside?</td><td>No, only via port forwarding or a proxy on the host</td><td>Yes, like any other machine on the LAN</td></tr>
+    <tr><td>Host firewall's role</td><td>Routes and masquerades (NAT) VM traffic</td><td>Usually none, unless bridge filtering is switched on (see below)</td></tr>
+    <tr><td>Cloud equivalent</td><td>Private subnet behind a NAT gateway</td><td>A VM with a public or directly routable address</td></tr>
+  </table>
+  <p class="muted">A third option, macvtap, attaches a VM straight to a physical NIC without a bridge. It is simple, but the host and its own VMs cannot talk to each other through it, which surprises people.</p>
+
+  <h2>Follow the packet</h2>
+  <p>Pick a scenario and step hop by hop. Each step shows the command that lets you see that hop on a real host.</p>
+
+  <div class="lab" data-net="kvm">
+    <h3>Lab: a packet through a KVM host</h3>
+    <p class="muted">The orange box is where the packet is now. Try all three scenarios.</p>
+    <div class="no-js"><p>NAT: VM eth0 → vnet0 → virbr0 → host routes it and masquerades the source to the host's IP → host eth0 → internet; conntrack translates the reply back. Bridged: LAN → host eth0 (a port of br0) → br0 forwards by MAC → vnet0 → VM, skipping the IP firewall unless br_netfilter is enabled. Port forward or load balancer: client → host:8080 → DNAT rule or HAProxy on the host → virbr0 → vnet0 → VM.</p></div>
+  </div>
+
+  <h2>The host firewall: who checks what</h2>
+  <p>The host's firewall is <strong>netfilter</strong> in the kernel, configured with <code>nftables</code> (<code>nft</code>) or the older <code>iptables</code> commands; firewalld and ufw are friendlier front ends to the same thing. For VM traffic, three facts explain most surprises:</p>
+  <ul>
+    <li><strong>Routed (NAT) VM traffic is forwarded traffic.</strong> It never touches the host's INPUT rules; it goes through FORWARD, and NAT happens in PREROUTING (DNAT) and POSTROUTING (masquerade). libvirt adds those rules for its NAT networks itself. Forwarding also needs <code>net.ipv4.ip_forward = 1</code>.</li>
+    <li><strong>Bridged traffic is switched, not routed</strong>, so by default the IP firewall never sees it. Load the <code>br_netfilter</code> module and set <code>net.bridge.bridge-nf-call-iptables = 1</code>, and suddenly it does. Kubernetes nodes require this setting; on a VM host it can quietly start dropping VM traffic.</li>
+    <li><strong>Docker on the same host</strong> sets the FORWARD policy to DROP. Install Docker on a KVM host with bridged VMs and the VMs can drop off the network. The usual fix is an explicit accept rule for the bridge (Docker provides a <code>DOCKER-USER</code> chain for your own rules).</li>
+  </ul>
+  <p>In the cloud, the provider's host does this job for you: a security group is a firewall applied at the VM's “front door” on the host, before traffic reaches any shared network. You manage it through the API instead of <code>nft</code>, which is lesson 3's idea again.</p>
+
+  <h2>Putting a load balancer in front of VMs</h2>
+  <table>
+    <tr><th>Approach</th><th>How</th><th>Good for</th><th>Watch out for</th></tr>
+    <tr><td>Port forward (DNAT)</td><td>An nftables/iptables rule: host:8080 → VM:80</td><td>One VM, simple exposure</td><td>No health checks; no spreading across VMs</td></tr>
+    <tr><td>Reverse proxy on the host</td><td>HAProxy, nginx or Envoy listening on the host, connecting to several VMs</td><td>HTTP routing, TLS, health checks</td><td>VMs see the proxy's IP, not the client's, unless you add <code>X-Forwarded-For</code> or the PROXY protocol</td></tr>
+    <tr><td>IPVS</td><td>The kernel's layer-4 load balancer, managed with <code>ipvsadm</code> or keepalived</td><td>Very high connection rates (kube-proxy can use it too)</td><td>Layer 4 only; harder to debug</td></tr>
+    <tr><td>Floating IP with keepalived</td><td>Two LB hosts share a virtual IP using VRRP</td><td>No single point of failure on your own LAN</td><td>Uses multicast and gratuitous ARP, so it does not work unchanged in a cloud VPC (lesson 3)</td></tr>
+  </table>
+  <p>The main course covers load balancer design in depth in <a href="../05-load-balancing.html">When and how to load balance</a> and <a href="../07-vm-load-balancing.html">Load balancing a fleet of VMs</a>.</p>
+
+  <div class="engineer">
+    <h3>From the engineer: the commands worth knowing</h3>
+    <p>These are the ones you reach for when a VM “has no network”. Work from the VM outwards, one row at a time, and you will find the broken hop.</p>
+  </div>
+  <div class="wide-scroll">
+  <table class="cmd-table">
+    <tr><th>Question</th><th>Command</th></tr>
+    <tr><td>Can this host run KVM at all?</td><td><code>lsmod | grep kvm</code> · <code>ls -l /dev/kvm</code> · <code>virt-host-validate</code></td></tr>
+    <tr><td>Which VMs exist and are running?</td><td><code>virsh list --all</code></td></tr>
+    <tr><td>Which tap device and bridge does a VM use?</td><td><code>virsh domiflist web1</code></td></tr>
+    <tr><td>What address did the VM get?</td><td><code>virsh domifaddr web1</code> · <code>virsh net-dhcp-leases default</code></td></tr>
+    <tr><td>How is a libvirt network defined?</td><td><code>virsh net-list --all</code> · <code>virsh net-dumpxml default</code></td></tr>
+    <tr><td>Interfaces, addresses, VLAN details</td><td><code>ip -br link</code> · <code>ip -br addr</code> · <code>ip -d link show eth0.10</code></td></tr>
+    <tr><td>Which ports are on which bridge?</td><td><code>bridge link</code> · <code>ip link show master br0</code></td></tr>
+    <tr><td>Which MAC is behind which bridge port?</td><td><code>bridge fdb show br br0</code></td></tr>
+    <tr><td>VLANs on a VLAN-aware bridge</td><td><code>bridge vlan show</code></td></tr>
+    <tr><td>Routes, rules, and the route a packet would take</td><td><code>ip route</code> · <code>ip rule</code> · <code>ip route get 1.1.1.1</code></td></tr>
+    <tr><td>Neighbours (ARP)</td><td><code>ip neigh</code></td></tr>
+    <tr><td>Is forwarding and bridge filtering on?</td><td><code>sysctl net.ipv4.ip_forward net.bridge.bridge-nf-call-iptables</code></td></tr>
+    <tr><td>Every firewall and NAT rule</td><td><code>sudo nft list ruleset</code> · <code>sudo iptables -L -n -v</code> · <code>sudo iptables -t nat -L -n -v</code></td></tr>
+    <tr><td>firewalld zones (RHEL family)</td><td><code>sudo firewall-cmd --get-active-zones</code> · <code>sudo firewall-cmd --list-all --zone=libvirt</code></td></tr>
+    <tr><td>Tracked connections and their NAT</td><td><code>sudo conntrack -L</code></td></tr>
+    <tr><td>What is listening, and who is connected?</td><td><code>ss -tlnp</code> · <code>ss -tn state established</code></td></tr>
+    <tr><td>Load balancer state</td><td><code>sudo ipvsadm -Ln</code> · HAProxy stats page or <code>echo "show stat" | sudo socat stdio /run/haproxy/admin.sock</code></td></tr>
+    <tr><td>Watch the packets themselves</td><td><code>sudo tcpdump -ni vnet0</code> · <code>sudo tcpdump -eni eth0 vlan</code> · <code>sudo tcpdump -ni any port 8080</code></td></tr>
+    <tr><td>NIC driver, speed and errors</td><td><code>ethtool eth0</code> · <code>ethtool -i eth0</code> · <code>ip -s link show eth0</code></td></tr>
+    <tr><td>Host network config (Ubuntu)</td><td><code>netplan get</code> · <code>networkctl status</code></td></tr>
+  </table>
+  </div>
+  <p class="muted">A useful trick: run <code>tcpdump</code> on each hop in turn (inside the VM, on <code>vnet0</code>, on the bridge, on the uplink). The first place the packet stops appearing is the broken hop.</p>
+
+  <div class="hand">
+    <h3>Do it by hand</h3>
+    <p>A VM on libvirt's default network can reach the internet, but a colleague on the office LAN cannot reach the web server running on it at <code>192.168.122.50:80</code>. (1) Why not? (2) Give two ways to make it reachable. (3) You choose HAProxy on the host. The web server's logs now show every request coming from <code>192.168.122.1</code>. Why, and what do you do?</p>
+    <details><summary>Show answer</summary><p>(1) The default network is NAT: <code>192.168.122.0/24</code> exists only inside the host, and the LAN has no route to it, just as nothing on the internet can reach a private subnet behind a NAT gateway. (2) Put the VM on a bridged network (<code>br0</code> with the physical NIC) so it gets a LAN address; or forward a host port to it with a DNAT rule or a proxy on the host. (3) HAProxy opens its own connection to the VM from the host's address on <code>virbr0</code>, which is <code>.1</code>. Configure HAProxy to add an <code>X-Forwarded-For</code> header (<code>option forwardfor</code>) and have the web server log that header, or use the PROXY protocol if the server supports it.</p></details>
+  </div>
+
+  <h2>Key takeaways</h2>
+  <ul>
+    <li>KVM is the kernel's hypervisor, QEMU provides each VM's virtual hardware (virtio-net NICs), and libvirt manages VMs and networks.</li>
+    <li>A VM's NIC appears on the host as a tap device plugged into a bridge: <code>virbr0</code> for libvirt's NAT network, <code>br0</code> for a bridged one.</li>
+    <li>NAT traffic is routed through the host's FORWARD and NAT rules; bridged traffic skips the IP firewall unless br_netfilter is on.</li>
+    <li>To expose VMs, use a port forward, a proxy such as HAProxy, or IPVS. Proxies hide the client's IP unless you pass it along.</li>
+    <li>Debug from the VM outwards, one hop at a time, with <code>virsh</code>, <code>ip</code>, <code>bridge</code>, <code>nft</code>, <code>ss</code> and <code>tcpdump</code>.</li>
+  </ul>
+
+  <h2>Where next</h2>
+  <p>That completes link and host networking. Continue with the main course, starting at <a href="../01-follow-the-packet.html">Follow the packet</a>, or go straight to <a href="../08-private-connectivity.html">Private connectivity and egress</a> to see NAT and firewalls at cloud scale.</p>
+
+  <section id="quiz"></section>
+</main>
+<script type="application/json" id="quiz-data">
+[
+ {"q":"What does KVM itself provide?","options":["The virtual network card","The kernel's ability to run VMs using the CPU's virtualisation features","The virsh command"],"answer":1,"why":"KVM is a Linux kernel module. QEMU provides the virtual devices and libvirt provides virsh and the management layer."},
+ {"q":"On the host, where do you find a running VM's network card?","options":["As a tap device such as vnet0, plugged into a bridge","As a second eth0","Only inside the VM"],"answer":0,"why":"Each VM NIC is a tap device on the host. virsh domiflist shows which one and which bridge it is on."},
+ {"q":"A VM on libvirt's default network reaches the internet. Which rule changes its source address?","options":["A DNAT rule in PREROUTING","A masquerade rule in POSTROUTING","A rule in the INPUT chain"],"answer":1,"why":"Outbound traffic from the NAT network is masqueraded to the host's address on the way out. Conntrack reverses it for the reply."},
+ {"q":"After installing Docker on a KVM host, bridged VMs lose their network. What is the likely cause?","options":["Docker deletes bridges","Docker set the FORWARD policy to DROP, and bridged traffic is being filtered","Docker changes the VMs' MAC addresses"],"answer":1,"why":"Docker sets FORWARD to DROP. With bridge filtering on, VM traffic hits that policy. Add an explicit accept rule, for example in DOCKER-USER."},
+ {"q":"HAProxy on the host balances across three VMs. Why do the VMs log the host's IP instead of the client's?","options":["HAProxy opens a new connection from the host to the VM","The VMs are misconfigured","DNAT always hides the client"],"answer":0,"why":"A proxy terminates the client's connection and opens its own. Pass the client IP with X-Forwarded-For or the PROXY protocol."}
+]
+</script>
+<script src="lessons.js"></script>
+<script src="../../course.js"></script>
+<script src="link-host.js"></script>
+</body>
+</html>

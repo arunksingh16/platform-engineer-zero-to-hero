@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>2. Unicast, broadcast and multicast · Link and host networking</title>
+<meta name="description" content="Three ways to address a frame: to one, to everyone, or to a group. Watch a broadcast flood a switch, and step through ARP, the broadcast every IPv4 network depends on.">
+<link rel="stylesheet" href="../../style.css">
+<link rel="stylesheet" href="link-host.css">
+</head>
+<body data-lesson="2">
+<main>
+  <span class="tag">Link and host networking · Lesson 2</span>
+  <h1>One, everyone, or a club: unicast, broadcast and multicast</h1>
+  <p class="lead">In lesson 1 every frame was addressed to one NIC. That is the common case, but it is not the only one. A frame can also be addressed to <em>everyone</em> on the network, or to <em>a group</em> that asked to listen. These two special cases explain DHCP, ARP, failover tools and video streaming, and they are exactly the cases the cloud treats differently.</p>
+
+  <div class="goal">
+    <h3>By the end you can…</h3>
+    Tell unicast, broadcast and multicast apart by their destination address, explain what a broadcast domain is and why it is kept small, walk through ARP step by step, and work out a subnet's broadcast address.
+  </div>
+
+  <h2>Picture it: a phone call, the school speaker, a club noticeboard</h2>
+  <figure class="illustration">
+    <svg viewBox="0 0 620 230" role="img" aria-label="Three panels. Unicast: one arrow to one person. Broadcast: ripples reach every person. Multicast: arrows only to the two club members.">
+      <g font-size="12">
+        <text x="103" y="24" text-anchor="middle" class="lbl-signal">unicast: to one</text>
+        <text x="310" y="24" text-anchor="middle" class="lbl-grad">broadcast: to all</text>
+        <text x="517" y="24" text-anchor="middle" class="lbl" font-weight="700" fill="#7c3aed">multicast: to a group</text>
+      </g>
+      <g stroke="var(--line-strong)" fill="var(--card)">
+        <rect x="10" y="36" width="186" height="184" rx="12"/><rect x="217" y="36" width="186" height="184" rx="12"/><rect x="424" y="36" width="186" height="184" rx="12"/>
+      </g>
+      <!-- unicast -->
+      <circle cx="103" cy="80" r="11" fill="var(--signal)"/>
+      <line x1="103" y1="94" x2="150" y2="176" stroke="var(--signal)" stroke-width="3" stroke-linecap="round"/>
+      <g fill="var(--line-strong)"><circle cx="50" cy="186" r="10"/><circle cx="103" cy="186" r="10"/><circle cx="156" cy="186" r="10" fill="var(--signal)"/></g>
+      <!-- broadcast -->
+      <circle cx="310" cy="112" r="30" fill="none" stroke="var(--grad)" stroke-width="3" class="ripple"/>
+      <circle cx="310" cy="112" r="30" fill="none" stroke="var(--grad)" stroke-width="3" class="ripple r2"/>
+      <circle cx="310" cy="112" r="30" fill="none" stroke="var(--grad)" stroke-width="3" class="ripple r3"/>
+      <circle cx="310" cy="112" r="11" fill="var(--grad)"/>
+      <g fill="var(--grad)"><circle cx="257" cy="186" r="10"/><circle cx="310" cy="186" r="10"/><circle cx="363" cy="186" r="10"/><circle cx="245" cy="70" r="10"/><circle cx="375" cy="70" r="10"/></g>
+      <!-- multicast -->
+      <circle cx="517" cy="80" r="11" fill="#7c3aed"/>
+      <g stroke="#7c3aed" stroke-width="3" stroke-linecap="round"><line x1="511" y1="94" x2="468" y2="174"/><line x1="523" y1="94" x2="566" y2="174"/></g>
+      <g fill="var(--line-strong)"><circle cx="464" cy="186" r="10" fill="#7c3aed"/><circle cx="517" cy="186" r="10"/><circle cx="570" cy="186" r="10" fill="#7c3aed"/></g>
+      <text x="517" y="212" text-anchor="middle" class="lbl-muted" font-size="11">only the ones who joined</text>
+    </svg>
+    <figcaption>Same network, three ways to address a message.</figcaption>
+  </figure>
+  <ul>
+    <li><strong>Unicast</strong> is a phone call: one caller, one person picks up. Everyone else's phone stays silent.</li>
+    <li><strong>Broadcast</strong> is the school loudspeaker: “Would the owner of a blue bicycle…” Every classroom hears it and every student has to stop and listen, even though it concerns one person.</li>
+    <li><strong>Multicast</strong> is the chess club noticeboard: only people who joined the club read it. Nobody else is interrupted.</li>
+  </ul>
+
+  <div class="teacher">
+    <h3>From the teacher</h3>
+    <p>The loudspeaker is useful exactly when you do not know who to ask. That is its whole purpose, and also its cost: one question interrupts everybody. A good school uses it rarely and keeps each speaker system to one building. Networks follow the same rule.</p>
+  </div>
+
+  <h2>How the address tells them apart</h2>
+  <table>
+    <tr><th>Kind</th><th>Destination MAC</th><th>Destination IP (IPv4)</th><th>Who reads it</th></tr>
+    <tr><td>Unicast</td><td>one NIC, e.g. <code>02:1a:2b:00:00:ff</code></td><td>one host, e.g. <code>10.0.1.10</code></td><td>That NIC only</td></tr>
+    <tr><td>Broadcast</td><td><code>ff:ff:ff:ff:ff:ff</code> (all ones)</td><td>the subnet's last address, e.g. <code>10.0.1.255</code> in <code>10.0.1.0/24</code>, or <code>255.255.255.255</code></td><td>Every host on the local network</td></tr>
+    <tr><td>Multicast</td><td>starts <code>01:00:5e</code> for IPv4 (lowest bit of the first byte set)</td><td><code>224.0.0.0</code> to <code>239.255.255.255</code></td><td>Hosts that joined that group</td></tr>
+  </table>
+  <p>Remember the “group bit” from lesson 1? A destination MAC with the lowest bit of its first byte set is a group address. All ones is the biggest group of all: everyone.</p>
+
+  <h2>Watch the difference</h2>
+  <p>Host A sends one frame. Change how it is addressed and count how many hosts it disturbs. Click hosts B to F to add them to or remove them from the multicast group (♪), and try multicast with and without <strong>IGMP snooping</strong>, a switch feature that listens to hosts joining groups so it can send multicast only where it is wanted.</p>
+
+  <div class="lab" data-net="cast">
+    <h3>Lab: one frame, three ways</h3>
+    <p class="muted">Predict first: for a broadcast, how many CPUs have to read the frame?</p>
+    <p class="no-js">Unicast to F: one copy, one host reads it. Broadcast: five copies, and all five hosts must read it. Multicast to a group of two without IGMP snooping: five copies, but only the two members' NICs pass it up; with snooping, the switch sends just two copies.</p>
+  </div>
+
+  <h2>The broadcast domain</h2>
+  <p>Everything a broadcast can reach is one <strong>broadcast domain</strong>. Switches pass broadcasts on; <strong>routers stop them</strong>. In practice a broadcast domain is one subnet, or one VLAN.</p>
+  <p>This is why networks are split up. Put 5,000 machines in one domain and every ARP request, every DHCP request and every chatty discovery protocol interrupts all 5,000 of them. Worse, if someone cables two switches into a loop, broadcasts circle forever and multiply: a <strong>broadcast storm</strong> that can take a whole floor offline in seconds. Small domains limit the blast radius.</p>
+
+  <h2>ARP: the broadcast every network needs</h2>
+  <p>Here is the puzzle. Your app knows the destination's <em>IP</em> address, say <code>10.0.1.7</code>. But the NIC can only send frames to a <em>MAC</em> address. How does a host find the MAC for an IP it has never talked to? It does not know who to ask, so it asks everyone. That is the <strong>Address Resolution Protocol (ARP)</strong>.</p>
+
+  <div class="lab" data-net="arp">
+    <h3>Lab: ARP, step by step</h3>
+    <p class="muted">Orange is the broadcast question; blue is the unicast answer.</p>
+    <p class="no-js">1. A needs the MAC for 10.0.1.7; its ARP cache is empty. 2. A broadcasts “Who has 10.0.1.7? Tell 10.0.1.5” to ff:ff:ff:ff:ff:ff, and the switch floods it. 3. B and D ignore it; C recognises its IP. 4. C replies by unicast: “10.0.1.7 is at 02:1a:2b:00:00:cc”. 5. A caches the answer and sends the real data as unicast.</p>
+  </div>
+
+  <p>The question is a broadcast; the answer is unicast. Both sides cache the result for a while (Linux keeps an entry for tens of seconds after its last use, then checks again), so a busy conversation does not shout on every packet.</p>
+  <p>A cousin is the <strong>gratuitous ARP</strong>: an answer nobody asked for, broadcast as “10.0.1.50 is at my MAC now”. Failover tools use it to move a “floating” IP from a dead server to a healthy one in under a second. Keep that one in mind for lesson 3.</p>
+  <p>Other everyday users of broadcast: <strong>DHCP</strong> (a new machine with no address shouts “is there a DHCP server?”), Wake-on-LAN, and older discovery protocols such as NetBIOS. Users of multicast: <strong>VRRP</strong> and keepalived (<code>224.0.0.18</code>), mDNS for printers and smart speakers (<code>224.0.0.251</code>), routing protocols like OSPF, and financial market data feeds.</p>
+
+  <div class="engineer">
+    <h3>From the engineer</h3>
+    <p>IPv6 has no broadcast at all. It replaced ARP with Neighbour Discovery, which uses carefully targeted multicast groups so that only one or two hosts are interrupted, not the whole subnet. The designers had seen what broadcast costs at scale. On IPv4, these are the commands you will actually use:</p>
+<pre><code>ip neigh                      # the ARP cache: IP, MAC, and state (REACHABLE, STALE, FAILED)
+sudo tcpdump -n -i eth0 arp   # watch ARP requests and replies live
+arping -I eth0 10.0.1.7       # ask "who has 10.0.1.7?" yourself</code></pre>
+    <p>An entry stuck in <code>FAILED</code> or <code>INCOMPLETE</code> means nobody answered the question: wrong subnet, host down, or a firewall eating the frames. It is one of the quickest checks when “ping works from one box but not the other”.</p>
+  </div>
+
+  <div class="hand">
+    <h3>Do it by hand</h3>
+    <p>(1) What is the broadcast address of <code>192.168.10.0/26</code>? (2) A frame's destination MAC is <code>01:00:5e:01:01:01</code>. Unicast, broadcast or multicast? (3) Host A has never talked to <code>192.168.10.20</code>, which is in its own subnet. List the frames on the wire before A's first data packet arrives, and say which are broadcast.</p>
+    <details><summary>Show answer</summary><p>(1) A /26 has 64 addresses, so the subnet runs from <code>.0</code> to <code>.63</code>; the broadcast address is the last one, <code>192.168.10.63</code>. (2) Multicast: it starts with <code>01:00:5e</code>, and the first byte's lowest bit is 1. It is the MAC for the IPv4 group <code>239.1.1.1</code>. (3) Three frames: the ARP request (broadcast), the ARP reply (unicast), then the data packet (unicast). Only the first one interrupts everybody.</p></details>
+  </div>
+
+  <h2>Key takeaways</h2>
+  <ul>
+    <li>Unicast goes to one NIC, broadcast to every host on the local network, multicast to hosts that joined a group.</li>
+    <li>A broadcast domain ends at a router. Keep domains small: every broadcast interrupts every host in them.</li>
+    <li>ARP finds the MAC for an IP with a broadcast question and a unicast answer, then caches it.</li>
+    <li>DHCP, ARP, gratuitous ARP failover and VRRP all depend on broadcast or multicast. Remember that list for the next lesson.</li>
+  </ul>
+
+  <section id="quiz"></section>
+</main>
+<script type="application/json" id="quiz-data">
+[
+ {"q":"A switch receives a frame addressed to ff:ff:ff:ff:ff:ff. What does it do?","options":["Sends it out of every port except the one it came in on","Drops it as invalid","Sends it only to the router"],"answer":0,"why":"All ones is the broadcast MAC. A switch always floods broadcasts, and every host on the network has to read them."},
+ {"q":"In ARP, which message is the broadcast?","options":["The reply: 10.0.1.7 is at …:cc","The request: who has 10.0.1.7?","Both"],"answer":1,"why":"The asker does not know who has the IP, so the question goes to everyone. The owner knows exactly who asked, so the answer is unicast."},
+ {"q":"Where does a broadcast domain end?","options":["At the switch","At a router","At the edge of the building"],"answer":1,"why":"Switches flood broadcasts; routers do not forward them. In practice one subnet or VLAN is one broadcast domain."},
+ {"q":"What does IGMP snooping change for multicast?","options":["It encrypts the group traffic","The switch sends group traffic only to ports where a member joined, instead of flooding","It converts multicast into broadcast"],"answer":1,"why":"Without snooping a switch floods multicast like broadcast. With it, the switch has listened to the joins and knows which ports want the group."},
+ {"q":"What is the broadcast address of 10.20.0.0/24?","options":["10.20.0.0","10.20.0.1","10.20.0.255"],"answer":2,"why":"The broadcast address is the last address in the subnet. For a /24 that is .255."}
+]
+</script>
+<script src="lessons.js"></script>
+<script src="../../course.js"></script>
+<script src="link-host.js"></script>
+</body>
+</html>

@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>4. VLANs: two networks on one cable · Link and host networking</title>
+<meta name="description" content="What a VLAN is, why the 802.1Q tag exists, how access and trunk ports differ, and how one physical NIC carries several networks, with a live switch to try it on.">
+<link rel="stylesheet" href="../../style.css">
+<link rel="stylesheet" href="link-host.css">
+</head>
+<body data-lesson="4">
+<main>
+  <span class="tag">Link and host networking · Lesson 4</span>
+  <h1>VLANs: two networks on one cable</h1>
+  <p class="lead">In lesson 2 a broadcast reached everybody on the switch. That is fine for six machines and a disaster for six hundred, and it also means accounts, guests and servers all share one room. Buying a separate switch and cable for every network would fix it, at great cost. VLANs fix it in software: one switch, one cable, several separate networks.</p>
+
+  <div class="goal">
+    <h3>By the end you can…</h3>
+    Explain what a VLAN is, read the four bytes of an 802.1Q tag, tell an access port from a trunk port, explain how one physical NIC carries two networks, and create a VLAN interface on Linux.
+  </div>
+
+  <h2>Picture it: one corridor, coloured doors</h2>
+  <figure class="illustration">
+    <svg viewBox="0 0 620 220" role="img" aria-label="One school corridor with blue and purple classroom doors. An announcement on the blue speaker reaches only blue rooms.">
+      <rect x="20" y="92" width="580" height="36" rx="6" fill="var(--paper)" stroke="var(--line-strong)"/>
+      <text x="310" y="115" text-anchor="middle" class="lbl-muted" font-size="11">one shared corridor (the cable)</text>
+      <g stroke-width="2">
+        <rect x="50" y="24" width="90" height="60" rx="6" fill="var(--note-soft)" stroke="var(--note)"/>
+        <rect x="200" y="24" width="90" height="60" rx="6" fill="var(--v20-soft)" stroke="var(--v20)"/>
+        <rect x="350" y="24" width="90" height="60" rx="6" fill="var(--note-soft)" stroke="var(--note)"/>
+        <rect x="500" y="24" width="90" height="60" rx="6" fill="var(--v20-soft)" stroke="var(--v20)"/>
+        <rect x="125" y="136" width="90" height="60" rx="6" fill="var(--v20-soft)" stroke="var(--v20)"/>
+        <rect x="275" y="136" width="90" height="60" rx="6" fill="var(--note-soft)" stroke="var(--note)"/>
+        <rect x="425" y="136" width="90" height="60" rx="6" fill="var(--v20-soft)" stroke="var(--v20)"/>
+      </g>
+      <g font-size="12" text-anchor="middle" class="lbl">
+        <text x="95" y="59">blue</text><text x="245" y="59">purple</text><text x="395" y="59">blue</text><text x="545" y="59">purple</text>
+        <text x="170" y="171">purple</text><text x="320" y="171">blue</text><text x="470" y="171">purple</text>
+      </g>
+      <circle cx="95" cy="54" r="34" fill="none" stroke="var(--note)" stroke-width="3" class="ripple"/>
+      <circle cx="320" cy="166" r="34" fill="none" stroke="var(--note)" stroke-width="3" class="ripple r2"/>
+      <circle cx="395" cy="54" r="34" fill="none" stroke="var(--note)" stroke-width="3" class="ripple r3"/>
+    </svg>
+    <figcaption>Every room opens onto the same corridor, but the blue speaker system is wired only to blue rooms. Purple rooms never hear blue announcements.</figcaption>
+  </figure>
+  <p>Picture a school where every classroom opens onto one long corridor, but there are two separate loudspeaker systems: one wired to the blue rooms, one to the purple rooms. An announcement for blue rooms is heard in every blue room and nowhere else. The building and corridor are shared; the <em>announcement groups</em> are not.</p>
+  <p>A <strong>VLAN</strong> (virtual LAN) is one of those groups. A switch with VLANs behaves like several separate switches that happen to share a box. Each VLAN is its own <strong>broadcast domain</strong>: a broadcast in VLAN 10 is flooded only to VLAN 10 ports.</p>
+
+  <div class="teacher">
+    <h3>From the teacher</h3>
+    <p>Two machines in different VLANs on the same switch cannot talk directly, even if they are plugged in side by side. To cross from blue to purple you must leave the room and go through the office, which is a router. That is the whole point: separation by default, crossing only where you decide.</p>
+  </div>
+
+  <h2>Access ports and trunk ports</h2>
+  <ul>
+    <li>An <strong>access port</strong> belongs to one VLAN. The device plugged in (a laptop, a printer) knows nothing about VLANs. The switch simply remembers “port 3 is VLAN 10”.</li>
+    <li>A <strong>trunk port</strong> carries several VLANs over one cable, usually to another switch, a router or a server that hosts VMs. Now a problem appears: when a frame arrives on a trunk, which VLAN is it from? The cable is shared. Something in the frame has to say.</li>
+  </ul>
+
+  <h2>The 802.1Q tag</h2>
+  <p>That something is a small label, defined by the IEEE 802.1Q standard, inserted into the Ethernet frame right after the source MAC. It is four bytes long:</p>
+  <div class="frame-fields" aria-label="An Ethernet frame with an 802.1Q tag between the source MAC and the type field">
+    <span>dest MAC<small>6 bytes</small></span><span>source MAC<small>6 bytes</small></span><span class="tag8021q">802.1Q tag<small>4 bytes</small></span><span>type<small>2 bytes</small></span><span>data<small>46 to 1500</small></span><span>checksum<small>4 bytes</small></span>
+  </div>
+  <table>
+    <tr><th>Field</th><th>Bits</th><th>What it says</th></tr>
+    <tr><td>TPID</td><td>16</td><td>Always <code>0x8100</code>: “a VLAN tag follows”. It sits where the type field normally is, so a device that does not understand tags knows to leave this frame alone.</td></tr>
+    <tr><td>PCP</td><td>3</td><td>Priority, 0 to 7, for quality of service (for example voice before backups).</td></tr>
+    <tr><td>DEI</td><td>1</td><td>“Drop me first if you are congested.”</td></tr>
+    <tr><td>VID</td><td>12</td><td>The VLAN ID. 12 bits give 4,096 values; 0 and 4095 are reserved, so you can use 1 to 4094.</td></tr>
+  </table>
+  <p>Tags normally exist <strong>only on trunks</strong>. The switch adds the tag when a frame goes out of a trunk, and removes it when the frame goes out of an access port. A laptop never sees one.</p>
+
+  <h2>Try it</h2>
+  <p>Hosts A and C are in VLAN 10 (blue), B and D in VLAN 20 (purple). Server S has one NIC on a <strong>trunk</strong> port and runs two VLAN interfaces, <code>eth0.10</code> and <code>eth0.20</code>. Send broadcasts from different hosts, watch the tag appear on the trunk, then untick “VLANs configured” to see the flat network from lesson 2.</p>
+
+  <div class="lab" data-net="vlan">
+    <h3>Lab: one switch, two networks, one trunk</h3>
+    <p class="muted">Predict first: when A broadcasts, does B hear it? Does the server?</p>
+    <p class="no-js">A broadcasts in VLAN 10: the switch floods it to C (untagged) and to the server's trunk with tag 10, where Linux hands it to eth0.10. B and D never get a copy. If the server sends from eth0.20, the frame leaves tagged 20 and reaches only B and D. Without VLANs, every broadcast reaches all four hosts and the server.</p>
+  </div>
+
+  <h2>Why one physical NIC can carry both networks</h2>
+  <p>Look at what the server just did. One cable, one NIC, and yet it is a member of two separate networks with two separate addresses. That works because <strong>the tag travels with every frame</strong>:</p>
+  <ol>
+    <li>Linux creates a <strong>VLAN sub-interface</strong> for each VLAN, conventionally named <code>eth0.10</code> and <code>eth0.20</code>. Each one has its own IP address, as if it were a separate card.</li>
+    <li>Anything sent out of <code>eth0.10</code> gets tag 10 added before it leaves the real NIC. Anything out of <code>eth0.20</code> gets tag 20.</li>
+    <li>When a tagged frame arrives, the kernel reads the VLAN ID, strips the tag, and delivers the frame to the matching sub-interface. A frame with tag 20 never reaches <code>eth0.10</code>.</li>
+  </ol>
+  <p>So the cable is shared, but every frame carries its network's name on it. This is exactly how a hypervisor host connects VMs to many networks through one or two uplinks, and how a single router port can route between VLANs (often called “router on a stick”).</p>
+
+  <div class="engineer">
+    <h3>From the engineer</h3>
+    <p>Creating a VLAN interface by hand takes one command, and is gone after a reboot. For a permanent setup, use Netplan (next lesson).</p>
+<pre><code>sudo ip link add link eth0 name eth0.10 type vlan id 10
+sudo ip addr add 10.10.0.5/24 dev eth0.10
+sudo ip link set eth0.10 up
+
+ip -d link show eth0.10          # "vlan protocol 802.1Q id 10 ..."
+sudo tcpdump -eni eth0 vlan      # -e prints link headers, so you see the tags
+bridge vlan show                 # VLANs on a VLAN-aware Linux bridge</code></pre>
+    <p>Two things bite in practice. First, the <strong>switch port must be a trunk that allows your VLAN</strong>; if it is an access port, your tagged frames are dropped and nothing on the host tells you why. Second, a trunk usually has one <strong>native VLAN</strong> whose frames travel untagged. Mismatched native VLANs between two ends quietly leak traffic between networks, so many teams set the native VLAN to an unused ID.</p>
+    <p>In the cloud you will rarely configure VLANs. Providers isolate VPCs with overlay encapsulation such as VXLAN or Geneve, whose 24-bit network ID allows about 16 million networks instead of 4,094. VLANs reappear on your own KVM, OpenStack or Proxmox hosts, and in a few cloud features (AWS uses VLAN tags for ENI trunking on container hosts, for example).</p>
+  </div>
+
+  <div class="hand">
+    <h3>Do it by hand</h3>
+    <p>(1) A host in VLAN 10 pings a host in VLAN 20 on the same switch. What is needed for it to work? (2) Server S sends a DHCP request out of <code>eth0.20</code>. What tag does the frame carry on the trunk, and which access ports get a copy? (3) Why can a VLAN ID not be 5000?</p>
+    <details><summary>Show answer</summary><p>(1) A router (or a layer-3 switch) with an address in each VLAN, and each host's default gateway pointing at it. Two VLANs are two networks; the switch will never bridge between them. (2) Tag 20 on the trunk. DHCP requests are broadcasts, so every VLAN 20 access port gets an untagged copy, and no VLAN 10 port does. (3) The VID field is 12 bits, so the largest value is 4095, which is reserved. Usable IDs are 1 to 4094.</p></details>
+  </div>
+
+  <h2>Key takeaways</h2>
+  <ul>
+    <li>A VLAN splits one switch into several separate broadcast domains. Crossing between them needs a router.</li>
+    <li>Access ports belong to one VLAN and carry untagged frames. Trunk ports carry many VLANs, so each frame needs a tag.</li>
+    <li>The 802.1Q tag is 4 bytes after the source MAC; its 12-bit VID names the VLAN (1 to 4094).</li>
+    <li>One NIC carries several networks because every frame carries its tag; Linux demultiplexes them to sub-interfaces like <code>eth0.10</code>.</li>
+  </ul>
+
+  <section id="quiz"></section>
+</main>
+<script type="application/json" id="quiz-data">
+[
+ {"q":"Host A in VLAN 10 sends a broadcast. Which hosts on the same switch receive it?","options":["Every host on the switch","Only hosts in VLAN 10, including servers on trunks that carry VLAN 10","Only the router"],"answer":1,"why":"Each VLAN is its own broadcast domain. The switch floods the broadcast only to ports in VLAN 10, and tags it on trunks that carry VLAN 10."},
+ {"q":"Why do frames on a trunk port need a tag, but frames on an access port do not?","options":["Trunks are faster","A trunk carries several VLANs over one cable, so each frame must say which VLAN it belongs to","Access ports do not support Ethernet"],"answer":1,"why":"An access port belongs to one VLAN, so the switch already knows. A trunk is shared by many VLANs, so the frame itself must carry the VLAN ID."},
+ {"q":"How many bits are used for the VLAN ID in an 802.1Q tag?","options":["8","12","16"],"answer":1,"why":"12 bits give 4,096 values. 0 and 4095 are reserved, leaving 1 to 4094."},
+ {"q":"A server has one NIC on a trunk and the interfaces eth0.10 and eth0.20. A frame arrives tagged 20. Where does Linux deliver it?","options":["To eth0.10 and eth0.20","To eth0.20, with the tag removed","It drops it, because eth0 has no address"],"answer":1,"why":"The kernel reads the VLAN ID, strips the tag and hands the frame to the matching sub-interface. That is how one NIC belongs to two networks."},
+ {"q":"Your new eth0.30 interface on a server gets no traffic at all. The address and routes look right. What should you check first?","options":["That the switch port is a trunk allowing VLAN 30","That IPv6 is disabled","That the MAC address is unique"],"answer":0,"why":"If the switch port is an access port, or a trunk without VLAN 30 allowed, tagged frames are dropped by the switch and the host shows no error."}
+]
+</script>
+<script src="lessons.js"></script>
+<script src="../../course.js"></script>
+<script src="link-host.js"></script>
+</body>
+</html>

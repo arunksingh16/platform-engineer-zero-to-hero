@@ -3,6 +3,14 @@
 Twelve lessons for junior platform engineers: trace a request, identify each
 boundary, predict a failure, then prove recovery from the client's perspective.
 
+## Link and host networking sub-course
+
+`link-and-host/` is a six-lesson sub-course that comes before lesson 1: NICs and
+MAC addresses, unicast/broadcast/multicast and ARP, why cloud VPCs drop broadcast
+(and adding a second NIC), VLANs, Netplan, and KVM host networking with the host
+firewall, load balancing and a command cheat sheet. It has its own progress key
+and README; see [link-and-host/README.md](link-and-host/README.md).
+
 ## Visual learning
 
 Every lesson has a four-stage walkthrough with manual steps, play/pause and reset.
