@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>5. Drift, expiry, interruption and budgets · Karpenter in production</title>
+<meta name="description" content="Karpenter disruption in depth: the disruption and termination controllers, graceful versus forceful methods, drift, expiration, interruption handling, node auto repair, NodePool disruption budgets, terminationGracePeriod, PDBs and do-not-disrupt.">
+<link rel="stylesheet" href="../../style.css">
+</head>
+<body data-lesson="5">
+<main>
+  <span class="tag">Lesson 5</span>
+  <h1>Drift, expiry, interruption and budgets</h1>
+  <p class="lead">Consolidation is one reason a node goes away. A new AMI, a changed NodePool, a node's 30th birthday, a spot reclaim and a dead kubelet are others. Some of them wait politely for a replacement and respect your budgets. Some do not. Knowing which is which is the difference between a calm AMI rollout and an outage.</p>
+
+  <div class="goal">
+    <h3>By the end you can…</h3>
+    Separate graceful from forceful disruption, explain what makes a node drift, configure expiry and <code>terminationGracePeriod</code> together, set up interruption handling, write disruption budgets with reasons and schedules, and predict how PDBs and <code>karpenter.sh/do-not-disrupt</code> interact with all of them.
+  </div>
+
+  <h2>Two controllers</h2>
+  <p>The <strong>disruption controller</strong> decides <em>which</em> node to remove. It runs one method at a time, drift first and then consolidation, and for each candidate checks the NodePool's budget, simulates where the Pods would go, taints the node <code>karpenter.sh/disrupted:NoSchedule</code>, launches and waits for any replacement, and only then deletes the node.</p>
+  <p>The <strong>termination controller</strong> handles <em>how</em> any node is removed, whoever asked. Karpenter puts a finalizer on every node it creates, so a delete, from consolidation or from <code>kubectl delete node</code>, becomes a graceful shutdown: taint, evict Pods through the Eviction API so PDBs are respected, wait for volume attachments to be cleaned up, terminate the instance, then remove the finalizer. The docs note that without this finalizer, deleting a node object leaves the instance running in EC2 with nothing in the cluster pointing at it.</p>
+
+  <h2>Graceful versus forceful</h2>
+  <table>
+    <tr><th>Method</th><th>Kind</th><th>Waits for replacement?</th><th>Rate-limited by budgets?</th></tr>
+    <tr><td>Consolidation</td><td>Graceful</td><td>Yes</td><td>Yes (<code>Empty</code>, <code>Underutilized</code>)</td></tr>
+    <tr><td>Drift</td><td>Graceful</td><td>Yes</td><td>Yes (<code>Drifted</code>)</td></tr>
+    <tr><td>Expiration</td><td>Forceful</td><td>No, drains as soon as the node expires</td><td>No</td></tr>
+    <tr><td>Interruption</td><td>Forceful</td><td>Starts a replacement in parallel with the drain</td><td>No</td></tr>
+    <tr><td>Node auto repair (alpha)</td><td>See below</td><td>In v1.15, no</td><td>In v1.15, no; it has its own 20% safety limit</td></tr>
+    <tr><td>Manual delete</td><td>Forceful</td><td>No</td><td>No</td></tr>
+  </table>
+  <p>PDBs still apply to the drain of every one of them, because the termination controller evicts through the Eviction API. Budgets decide how many nodes <em>start</em> being disrupted; PDBs decide how fast each node's Pods may leave.</p>
+
+  <h2>Drift</h2>
+  <p>A node has drifted when it no longer matches its NodePool or NodeClass. Karpenter hashes the template and compares. The fields that count on AWS:</p>
+  <ul>
+    <li>NodePool <code>spec.template.spec.requirements</code> (and the rest of the template, such as labels, taints, <code>expireAfter</code> and <code>terminationGracePeriod</code>: changing those on the NodePool drifts existing nodes rather than editing them in place).</li>
+    <li>EC2NodeClass <code>subnetSelectorTerms</code>, <code>securityGroupSelectorTerms</code> and <code>amiSelectorTerms</code>.</li>
+  </ul>
+  <p>Two subtleties. Drift is judged on resolved values: widening requirements from <code>[m5.large]</code> to <code>[m5.large, m5.2xlarge]</code> does not drift an <code>m5.large</code> node, because it still fits. And drift can happen with no change to any YAML: if <code>amiSelectorTerms</code> resolve to a newer AMI (an <code>@latest</code> alias, or a tag that moved), every node on the old AMI is now drifted. That is also how a Kubernetes control-plane upgrade rolls your nodes: the alias resolves to the AMI for the new version.</p>
+  <p><strong>Behavioural fields do not drift nodes</strong>: <code>weight</code>, <code>limits</code> and everything under <code>disruption</code> can be changed freely.</p>
+
+  <h2>Expiration and terminationGracePeriod</h2>
+  <p><code>expireAfter</code> (default <code>720h</code>, 30 days, or <code>Never</code>) is a maximum node lifetime, used to keep nodes patched and to clear long-uptime problems. Expiration is <em>forceful</em>: once the time passes, the node starts draining immediately, budgets or not, and without waiting for a replacement. The Pods go Pending and normal provisioning catches them.</p>
+  <p>A drain can be blocked forever by a PDB that allows no disruptions, or by a <code>do-not-disrupt</code> Pod. <code>terminationGracePeriod</code> puts a ceiling on that. Once a node starts draining, after <code>terminationGracePeriod</code> the remaining Pods are force-deleted and the instance is terminated. Karpenter even deletes Pods early enough that each still gets its own <code>terminationGracePeriodSeconds</code> before the deadline. Together, the hard maximum node lifetime is <code>expireAfter + terminationGracePeriod</code>.</p>
+  <p>It also changes drift: with a <code>terminationGracePeriod</code> set, drift may select a node even if a PDB or <code>do-not-disrupt</code> would otherwise block it, so <q>crucial updates (e.g. AMI updates addressing CVEs) can't be blocked by misconfigured applications.</q></p>
+  <div class="callout">
+    <h3>The pairing rule</h3>
+    <p>The docs warn against setting <code>expireAfter</code> without <code>terminationGracePeriod</code> if any Pod uses <code>karpenter.sh/do-not-disrupt</code>: the result can be <q>partially drained nodes stuck in the cluster, driving up cluster cost and potentially requiring manual intervention</q>. Treat them as a pair.</p>
+  </div>
+
+  <h2>Interruption (AWS)</h2>
+  <p>With interruption handling enabled, Karpenter acts on involuntary events before they hit: spot interruption warnings, scheduled maintenance health events, instance stopping and terminating events, and instance status check failures. For a spot interruption it starts a replacement as soon as the warning arrives and drains the node in parallel; spot gives <strong>two minutes' notice</strong>, and Karpenter's normal node start-up time usually fits inside that.</p>
+  <p>Setup: an SQS queue, EventBridge rules that forward those events to it, and the controller started with <code>--interruption-queue</code> naming the queue. The getting-started CloudFormation creates all of it. Instance status checks only need the <code>ec2:DescribeInstanceStatus</code> permission. Spot <em>rebalance recommendations</em> are only recorded as events; Karpenter does not drain on them. Do not run the AWS Node Termination Handler alongside Karpenter: the FAQ recommends against it because both would act on the same events.</p>
+
+  <h2>Node auto repair (alpha)</h2>
+  <p>Behind the <code>NodeRepair</code> feature gate, Karpenter replaces nodes that report an unhealthy condition for too long: <code>Ready</code> False or Unknown for 30 minutes, or conditions set by a node monitoring agent (accelerated hardware, storage, networking, kernel, container runtime). In v1.15 repair is forceful: it terminates the node without the usual drain. Its safety valve is that it stops repairing a NodePool when more than 20% of its nodes are unhealthy, since that usually means a bad AMI or a zone problem that replacement cannot fix. The development docs describe repair becoming a graceful, budgeted method with an <code>Unhealthy</code> budget reason, so check the behaviour of the version you run.</p>
+
+  <h2>NodePool disruption budgets</h2>
+  <p>Budgets cap how many of a NodePool's nodes may be voluntarily disrupted at once. With none defined, the default is one budget of <code>nodes: 10%</code>.</p>
+  <pre><code>spec:
+  disruption:
+    consolidationPolicy: WhenEmptyOrUnderutilized
+    consolidateAfter: 5m
+    budgets:
+    - nodes: "10%"                      # everything, always
+    - nodes: "2"                        # AMI rollouts: two at a time
+      reasons: ["Drifted"]
+    - nodes: "0"                        # no cost-saving churn in business hours
+      reasons: ["Underutilized"]
+      schedule: "0 8 * * mon-fri"       # UTC; time zones are not supported
+      duration: 10h</code></pre>
+  <ul>
+    <li><strong>Reasons</strong> are <code>Empty</code>, <code>Drifted</code> and <code>Underutilized</code>. A budget with no reasons applies to all of them. For each reason, Karpenter takes the minimum of all budgets that apply.</li>
+    <li><strong>Percentages round up</strong>, then nodes already being deleted and nodes that are NotReady are subtracted: <code>allowed = roundup(total × percent) − deleting − notready</code>.</li>
+    <li><strong>Schedules</strong> are cron in <strong>UTC</strong>, and <code>schedule</code> and <code>duration</code> must be set together. Without them, a budget is always active.</li>
+    <li><strong>Budgets do not stop expiration</strong>, interruption or manual deletes.</li>
+  </ul>
+
+  <h2>Lab: how many nodes may go right now?</h2>
+  <div class="widget">
+    <h3>Budget calculator</h3>
+    <p class="muted">Uses the three budgets above.</p>
+    <div class="row">
+      <label for="bTotal">Nodes in NodePool</label>
+      <input id="bTotal" type="number" min="1" max="500" value="19" style="width:5em">
+      <label for="bDel">Already deleting</label>
+      <input id="bDel" type="number" min="0" max="50" value="0" style="width:4em">
+      <label for="bNR">NotReady</label>
+      <input id="bNR" type="number" min="0" max="50" value="0" style="width:4em">
+      <label><input type="checkbox" id="bHours"> Inside the business-hours window</label>
+    </div>
+    <table id="budgetOut"></table>
+    <p id="budgetLog" class="muted" aria-live="polite"></p>
+  </div>
+
+  <h2>Pod-level controls</h2>
+  <ul>
+    <li><strong>PodDisruptionBudgets.</strong> A node is only voluntarily disrupted if <em>every</em> PDB covering <em>every</em> Pod on it would allow the eviction. One PDB with zero allowed disruptions protects the whole node from consolidation, and from drift unless <code>terminationGracePeriod</code> is set.</li>
+    <li><strong><code>karpenter.sh/do-not-disrupt</code></strong> on a Pod acts like a single-Pod PDB that never allows eviction: <code>"true"</code> for permanent protection, or a duration such as <code>"30m"</code> that protects the Pod for that long after it starts. The node is excluded from consolidation and drift, and its drain waits for the Pod to finish, the annotation to lapse, or <code>terminationGracePeriod</code>. It does <em>not</em> protect against expiration, interruption or manual deletion.</li>
+    <li><strong>The same annotation on a Node</strong> stops Karpenter from choosing that node for voluntary disruption.</li>
+    <li><strong>Pausing a NodePool.</strong> A budget of <code>nodes: "0"</code> with no reasons stops all voluntary disruption for that NodePool. It is the switch to flip during an incident.</li>
+  </ul>
+
+  <div class="callout">
+    <h3>Teacher's note</h3>
+    <p>Think of budgets as the number of lanes on a bridge, and PDBs as the number of people allowed off a bus at each stop. Budgets limit how many buses can be on the bridge at once. PDBs limit how quickly each bus empties. Expiration, interruptions and manual deletes are emergency vehicles: they do not wait for a lane, but the bus still empties at the pace the PDB allows, up to the <code>terminationGracePeriod</code> deadline.</p>
+  </div>
+
+  <div class="callout">
+    <h3>Engineer's note</h3>
+    <p>A common production pattern: a small always-on budget (for example 10%), a separate <code>Drifted</code> budget of one or two nodes so AMI and control-plane upgrades roll slowly and can be stopped, a business-hours <code>Underutilized</code> freeze for latency-sensitive pools, <code>expireAfter</code> between 7 and 30 days, and a <code>terminationGracePeriod</code> of a few hours so no node lives forever. Batch and ML pools often use <code>WhenEmpty</code> and duration-based <code>do-not-disrupt</code> on jobs instead. Write these down per NodePool, review them like code, and alert on nodes that have been draining for longer than expected.</p>
+  </div>
+
+  <div class="hand">
+    <h3>✍️ Do it by hand</h3>
+    <p>NodePool <code>web</code> has 40 nodes and the budgets shown above. It is 10:00 UTC on a Tuesday. A new pinned AMI is merged.</p>
+    <ol>
+      <li>How many drifted nodes may Karpenter start replacing at once?</li>
+      <li>How many underutilised nodes may it consolidate right now?</li>
+      <li>One node holds a Pod whose PDB allows 0 disruptions. <code>terminationGracePeriod</code> is not set. What happens to that node during the rollout?</li>
+      <li>Ten nodes reach <code>expireAfter</code> at the same moment. Do the budgets slow that down?</li>
+    </ol>
+    <details><summary>Show answer</summary>
+      <p>1) Two. The <code>Drifted</code> budget of 2 is lower than 10% of 40 (4), and the minimum wins.</p>
+      <p>2) Zero. 10:00 UTC Tuesday is inside the <code>Underutilized</code> freeze (08:00 for 10 hours). Empty nodes can still be removed, up to 4.</p>
+      <p>3) Drift skips it, because a blocking PDB makes the node ineligible and there is no <code>terminationGracePeriod</code> to override that. It stays on the old AMI until the PDB allows an eviction. This is how a single misconfigured PDB leaves a CVE unpatched.</p>
+      <p>4) No. Expiration is forceful and ignores budgets. All ten start draining; their Pods' PDBs still limit how fast each drains. Spread <code>expireAfter</code> by not creating all nodes at once, or rely on drift and consolidation to refresh nodes earlier.</p>
+    </details>
+  </div>
+
+  <h2>Where this goes next</h2>
+  <p>Lessons 1 to 5 are the machine. Lesson 6 is what operating it looks like week to week: rolling AMIs, upgrading Kubernetes and Karpenter itself, and knowing from metrics that it is healthy.</p>
+
+  <h2 id="references">Sources</h2>
+  <ul>
+    <li><a href="https://karpenter.sh/docs/concepts/disruption/">Disruption</a>: controllers, drift fields, expiration, interruption, node auto repair, budgets, terminationGracePeriod, pod and node controls</li>
+    <li><a href="https://karpenter.sh/docs/concepts/nodepools/">NodePools</a>: expireAfter and terminationGracePeriod fields</li>
+    <li><a href="https://karpenter.sh/docs/faq/">FAQ</a>: Node Termination Handler and interruption queues</li>
+    <li><a href="https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/spot-instance-termination-notices.html">AWS: spot instance interruption notices</a></li>
+    <li><a href="https://kubernetes.io/docs/concepts/workloads/pods/disruptions/">Kubernetes: disruptions and PodDisruptionBudgets</a></li>
+  </ul>
+
+  <section id="quiz"></section>
+</main>
+<script type="application/json" id="quiz-data">
+[
+ {"q":"Which disruption methods are rate-limited by NodePool disruption budgets?","options":["All of them","Consolidation and drift","Expiration and interruption","Only manual deletes"],"answer":1,"why":"Budgets cover voluntary disruption: Empty, Underutilized and Drifted. Expiration, interruption and manual deletes ignore them."},
+ {"q":"A NodePool has 19 nodes and a single budget of 20%. None are deleting or NotReady. How many may be disrupted at once?","options":["3","4","5","19"],"answer":1,"why":"19 × 0.2 = 3.8, and percentages round up, so 4."},
+ {"q":"Which change does NOT drift existing nodes?","options":["A new AMI matched by amiSelectorTerms","A change to securityGroupSelectorTerms","Raising the NodePool's limits.cpu","Changing the NodePool's requirements to exclude the node's instance type"],"answer":2,"why":"limits, weight and disruption settings are behavioural fields and are not considered for drift."},
+ {"q":"Why pair expireAfter with terminationGracePeriod?","options":["expireAfter is ignored without it","So a PDB or do-not-disrupt Pod cannot keep an expired, half-drained node alive forever","It makes expiration respect budgets","It is required by the API"],"answer":1,"why":"terminationGracePeriod bounds the drain, so the hard maximum lifetime is the sum of the two."},
+ {"q":"What does karpenter.sh/do-not-disrupt on a Pod NOT protect against?","options":["Consolidation","Drift without terminationGracePeriod","Spot interruption and expiration","Being chosen for voluntary disruption"],"answer":2,"why":"Forceful methods still remove the node. The annotation only keeps the node out of voluntary disruption and delays its drain."}
+]
+</script>
+<script src="lessons.js"></script>
+<script src="../../course.js"></script>
+<script>
+(function(){
+  const $=id=>document.getElementById(id);
+  function calc(){
+    const total=Math.max(1,+$("bTotal").value||1), del=Math.max(0,+$("bDel").value||0), nr=Math.max(0,+$("bNR").value||0), hours=$("bHours").checked;
+    const budgets=[
+      {label:'10% (all reasons)', reasons:null, allowed:Math.ceil(total*0.10)-del-nr},
+      {label:'2 (Drifted)', reasons:["Drifted"], allowed:2-del-nr},
+      {label:'0 (Underutilized, business hours)', reasons:["Underutilized"], active:hours, allowed:0-del-nr},
+    ];
+    const rows=["Empty","Drifted","Underutilized"].map(reason=>{
+      const apply=budgets.filter(b=>(b.active===undefined||b.active)&&(!b.reasons||b.reasons.includes(reason)));
+      const allowed=Math.max(0,Math.min(...apply.map(b=>b.allowed)));
+      const which=apply.reduce((m,b)=>b.allowed<m.allowed?b:m,apply[0]);
+      return `<tr><td>${reason}</td><td class="${allowed?"ok":"err"}">${allowed}</td><td>${which.label}</td></tr>`;
+    });
+    $("budgetOut").innerHTML="<tr><th>Reason</th><th>May start now</th><th>Tightest budget</th></tr>"+rows.join("")+
+      `<tr><td>Expiration</td><td>no limit</td><td>forceful, budgets do not apply</td></tr>`;
+    $("budgetLog").textContent=`roundup(${total} × 10%) = ${Math.ceil(total*0.10)}, minus ${del} deleting and ${nr} NotReady.`;
+  }
+  ["bTotal","bDel","bNR","bHours"].forEach(id=>$(id).addEventListener("input",calc));
+  calc();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Karpenter in production</title>
+<meta name="description" content="Karpenter in depth: the provisioning loop, NodePools and NodeClasses, instance selection and spot, consolidation, disruption budgets, day-two operations, production pitfalls and platform design.">
+<link rel="stylesheet" href="../../style.css">
+</head>
+<body data-page="index">
+<main>
+  <span class="tag">8 lessons, about 30 minutes each</span>
+  <h1>Karpenter in production</h1>
+  <p class="lead">Lesson 7 of the Kubernetes course explained what Karpenter is for: notice Pending Pods, buy a machine shaped like them, and take it away when it is no longer needed. This sub-course is what you need to run it for real: how it decides, how you constrain it, how it saves money by moving your workloads around, and the ways that goes wrong at 3 a.m.</p>
+
+  <div class="goal">
+    <h3>How each lesson works</h3>
+    <ol>
+      <li><strong>Idea</strong> in plain words, with the problem before the YAML.</li>
+      <li><strong>Lab</strong>: a small simulation you can poke, where the lesson has a mechanism worth watching.</li>
+      <li><strong>Teacher's note and engineer's note</strong>: the intuition, then what it looks like in a real fleet.</li>
+      <li><strong>Do it by hand</strong>: a short exercise with a hidden answer.</li>
+      <li><strong>Quiz</strong>: pass it to complete the lesson.</li>
+    </ol>
+  </div>
+
+  <h2>Lessons</h2>
+  <ol class="lessons" id="lessons"></ol>
+
+  <div class="callout">
+    <h3>Before you start</h3>
+    <p>This is a side course of the <a href="../index.html">Kubernetes course</a>. It assumes <a href="../03-requests-and-limits.html">requests and limits</a>, <a href="../04-scheduling.html">scheduling and Pending Pods</a> and <a href="../07-node-autoscaling.html">node autoscaling</a>. Lessons 1 to 5 are the mechanism. Lessons 6 to 8 are operations, failure modes and platform design.</p>
+  </div>
+
+  <div class="callout">
+    <h3>Which parts are AWS</h3>
+    <p>The core (NodePool, NodeClaim, scheduling, consolidation, disruption, budgets) is vendor-neutral and lives in the Kubernetes SIG Autoscaling project. The NodeClass is provider-specific. Examples use the AWS provider, the most widely deployed, and every AWS-only field is labelled. Lesson 8 maps the same ideas to AKS node auto-provisioning and EKS Auto Mode.</p>
+  </div>
+
+  <h2>What you will be able to do</h2>
+  <p>Trace a Pending Pod through batching, simulation, NodeClaim creation, launch, registration and initialisation, and say where it is stuck. Write NodePools that are flexible enough to bin-pack and get spot capacity, with limits that stop a runaway. Predict which node consolidation will remove next and why it refuses some. Roll a new AMI across a fleet at a controlled pace with budgets, and know which disruption methods ignore those budgets. Diagnose the common production failures: startup-taint loops, nodes that never drain, zonal volume traps, IP exhaustion and spot capacity droughts.</p>
+
+  <p class="muted">Written against Karpenter v1.15 (the <code>karpenter.sh/v1</code> API) and its documentation as of December 2026. Alpha features are marked as alpha. Each lesson ends with its primary sources; check the linked documentation for your version before copying a manifest into production. Progress is stored only in your browser.</p>
+</main>
+<script src="lessons.js"></script>
+<script src="../../course.js"></script>
+</body>
+</html>

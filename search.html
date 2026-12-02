@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="Search every lesson in the platform handbook.">
+<title>Search — Platform Engineering: Zero to Hero</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="catalog search-page">
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+  <a class="brand" href="index.html"><span class="brand-mark" aria-hidden="true">pe.</span> The platform handbook</a>
+  <nav aria-label="Main navigation"><a href="index.html#courses">Courses</a><a href="Resources/index.html">Resources</a><a href="Skills/index.html">Skills</a><a href="https://github.com/arunksingh16/platform-engineer-zero-to-hero">GitHub ↗</a></nav>
+</header>
+<main id="main">
+  <span class="eyebrow">Search</span>
+  <h1>Search the handbook</h1>
+  <form class="search-box" role="search" action="search.html" method="get">
+    <label for="q" class="muted">Search every lesson, sub-course and reference page</label>
+    <input id="q" name="q" type="search" autocomplete="off" spellcheck="false" placeholder="for example: consolidation budgets, PodDisruptionBudget, VLAN">
+  </form>
+  <p id="search-status" class="muted" role="status">Loading the index…</p>
+  <ol id="search-results" class="search-results"></ol>
+  <noscript><p>Search needs JavaScript. You can still browse every course from the <a href="index.html">catalog</a>.</p></noscript>
+</main>
+<script src="search.js"></script>
+</body>
+</html>

@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>1. The provisioning loop · Karpenter in production</title>
+<meta name="description" content="How Karpenter turns Pending Pods into nodes: unschedulable Pods, batching windows, the scheduling simulation, NodeClaims, launch, registration and initialisation.">
+<link rel="stylesheet" href="../../style.css">
+</head>
+<body data-lesson="1">
+<main>
+  <span class="tag">Lesson 1</span>
+  <h1>The provisioning loop</h1>
+  <p class="lead">Every Karpenter node starts as a Pod that could not be placed. Between that Pod going <code>Pending</code> and a new machine running it there are six distinct steps, each with its own way to fail. If you can name the step a stuck Pod is in, you have already done most of the debugging.</p>
+
+  <div class="goal">
+    <h3>By the end you can…</h3>
+    Describe the six steps from an unschedulable Pod to an initialised node, explain why Karpenter batches Pods and what the batch window trades off, read a NodeClaim's conditions, and say which step a stuck Pod is waiting on.
+  </div>
+
+  <h2>Two controllers, one handshake</h2>
+  <p>Karpenter does not replace the Kubernetes scheduler. The scheduler still decides where every Pod runs. Karpenter only acts on Pods the scheduler has already given up on: in its own words, it <q>only attempts to schedule pods that have a status condition <code>Unschedulable=True</code>, which the kube scheduler sets when it fails to schedule the pod to existing capacity.</q></p>
+  <p>So the loop is a handshake between two controllers that never call each other:</p>
+  <ol>
+    <li><strong>kube-scheduler</strong> tries every existing node, fails, and marks the Pod <code>PodScheduled=False, reason=Unschedulable</code>.</li>
+    <li><strong>Karpenter</strong> sees that condition, decides what machine would fit, and creates it.</li>
+    <li>The new node registers and becomes Ready. <strong>kube-scheduler</strong> retries the Pod and, this time, binds it to the new node.</li>
+  </ol>
+
+  <div class="callout">
+    <h3>Teacher's note</h3>
+    <p>Think of a restaurant. The host (kube-scheduler) seats guests at existing tables. When every table is full, the host writes the party on a waiting list. Karpenter is the manager who reads the waiting list, looks at the size of every party on it, and orders new tables of the right size. The manager never seats anyone. When the table arrives, the host seats the party as usual.</p>
+  </div>
+
+  <h2>The six steps</h2>
+  <table>
+    <tr><th>#</th><th>Step</th><th>What happens</th><th>Where to look when stuck</th></tr>
+    <tr><td>1</td><td>Discover</td><td>Karpenter finds Pods marked unschedulable and checks their constraints against every NodePool and NodeClass.</td><td>Pod events, Karpenter log <code>found provisionable pod(s)</code></td></tr>
+    <tr><td>2</td><td>Batch</td><td>It waits briefly so a burst of Pods is solved together instead of one machine per Pod.</td><td>Controller flags <code>BATCH_IDLE_DURATION</code>, <code>BATCH_MAX_DURATION</code></td></tr>
+    <tr><td>3</td><td>Simulate</td><td>It runs its own scheduling simulation: which Pods fit on existing or in-flight capacity, and what new NodeClaims are needed for the rest.</td><td>Log <code>computed new nodeclaim(s) to fit pod(s)</code></td></tr>
+    <tr><td>4</td><td>Launch</td><td>It creates a NodeClaim object, then calls the cloud API to create an instance from the list of instance types it allows.</td><td><code>kubectl get nodeclaims</code>, condition <code>Launched</code></td></tr>
+    <tr><td>5</td><td>Register</td><td>The instance boots, the kubelet joins the cluster, and Karpenter stamps the Node with the NodePool's labels, taints and finalizer.</td><td>Condition <code>Registered</code>, taint <code>karpenter.sh/unregistered</code></td></tr>
+    <tr><td>6</td><td>Initialise</td><td>Karpenter waits for the Node to be Ready, for startup taints to be removed, and for requested resources (GPUs, for example) to appear.</td><td>Condition <code>Initialized</code></td></tr>
+  </table>
+  <p>Two details from step 4 and step 5 matter in incidents. If the cloud API returns an unrecoverable error such as insufficient capacity, Karpenter <q>will delete the NodeClaim, mark that instance type as temporarily unavailable, and create another NodeClaim if necessary.</q> And if the instance does not register as a Node within 15 minutes, Karpenter removes the NodeClaim and deletes the instance. A node that boots but never joins (wrong security group, broken user data, missing IAM role) shows up as a NodeClaim that is launched, never registered, and replaced every 15 minutes.</p>
+
+  <h2>Why batch at all</h2>
+  <p>A Deployment scaling from 10 to 60 replicas does not create 50 Pods at the same instant. The ReplicaSet controller creates them over a few seconds. If Karpenter reacted to each Pod as it appeared, it would buy fifty small machines. Batching lets it see the whole burst and buy a few larger ones.</p>
+  <p>Two settings control the window:</p>
+  <ul>
+    <li><strong>Batch idle duration</strong> (default <code>1s</code>): if no new Pending Pod arrives within this time, the batch closes.</li>
+    <li><strong>Batch max duration</strong> (default <code>10s</code>): the batch closes after this long no matter what, so a steady stream of Pods cannot postpone provisioning forever.</li>
+  </ul>
+  <p>The docs state the trade-off directly: shorter windows give <q>a slightly faster time from pending pod to node launch, in exchange for launching smaller nodes.</q> The defaults suit normal Deployment scale-ups. Raise them only when you know another system creates Pods slowly over many seconds and you would prefer fewer, larger nodes.</p>
+
+  <h2>Lab: watch the batch window</h2>
+  <div class="widget">
+    <h3>Batching, stepped</h3>
+    <p class="muted">Each Pod requests 1 vCPU. Karpenter closes a batch when no Pod arrives for the idle duration, or when the batch has been open for the max duration. Each batch is packed onto nodes of up to 16 vCPU.</p>
+    <div class="row">
+      <label for="gap">Gap between Pods</label>
+      <select id="gap">
+        <option value="0.1">0.1 s (a Deployment scale-up)</option>
+        <option value="0.6">0.6 s</option>
+        <option value="1.5" selected>1.5 s (a slow trickle)</option>
+        <option value="3">3 s</option>
+      </select>
+      <label for="idle">Idle duration</label>
+      <select id="idle">
+        <option value="1" selected>1 s (default)</option>
+        <option value="2">2 s</option>
+        <option value="5">5 s</option>
+      </select>
+      <label for="max">Max duration</label>
+      <select id="max">
+        <option value="10" selected>10 s (default)</option>
+        <option value="30">30 s</option>
+      </select>
+    </div>
+    <svg viewBox="0 0 640 120" width="100%" role="img" aria-label="A timeline of Pods arriving and the batches they fall into." id="timeline"></svg>
+    <table id="batchTally"></table>
+    <p id="batchLog" class="muted"></p>
+  </div>
+  <p>Try the slow trickle with the default idle duration, then raise the idle duration to 2 s. The same 20 Pods go from twenty one-Pod batches to a handful of larger ones. Then set the max duration back to 10 s and notice it still caps how long the first Pod waits.</p>
+
+  <h2>The simulation is the heart of it</h2>
+  <p>Step 3 is where Karpenter earns its keep. For each batch it runs a scheduling simulation that understands the same constraints kube-scheduler does: resource requests, node selectors, node affinity, taints and tolerations, topology spread, Pod affinity and anti-affinity, and the zone of any existing persistent volume. It also counts the overhead that every new node will carry before your Pod arrives: DaemonSet Pods and the kubelet's reserved resources.</p>
+  <p>Two consequences follow:</p>
+  <ul>
+    <li><strong>Karpenter is only as good as your requests.</strong> A Pod with no CPU or memory request looks free to the simulation. Karpenter will happily pack twenty of them onto a tiny node that then runs out of memory. Its troubleshooting guide lists unspecified requests as a cause of bin-packing failures.</li>
+    <li><strong>In-flight capacity counts.</strong> Karpenter's simulation includes NodeClaims it has launched but which are not Ready yet. That is why it does not buy a second machine for the same Pods while the first is still booting. kube-scheduler, by contrast, cannot see a node until it exists, which matters in lesson 4.</li>
+  </ul>
+
+  <div class="callout">
+    <h3>Engineer's note</h3>
+    <p>In a large fleet the first question in a "Pods stuck Pending" incident is not "is Karpenter working?" It is "which step?" Run <code>kubectl get nodeclaims -o wide</code>. No NodeClaim at all means steps 1 to 3: the Pod matches no NodePool, a NodePool limit is reached, or no instance type satisfies it, and the Pod's events and the controller log say which. A NodeClaim that is not <code>Launched</code> is a cloud API problem (capacity, quota, permissions). <code>Launched</code> but not <code>Registered</code> is a node bootstrap problem. <code>Registered</code> but not <code>Initialized</code> is usually a startup taint nobody removes, a CNI that never becomes ready, or a device plugin that never advertises its GPUs.</p>
+  </div>
+
+  <h2>What a NodeClaim looks like</h2>
+  <pre><code>$ kubectl get nodeclaims
+NAME            TYPE          CAPACITY   ZONE         NODE                         READY   AGE
+default-sfpsl   c6g.2xlarge   spot       us-west-2b   ip-10-0-87-12.us-west-2...   True    4m
+
+$ kubectl describe nodeclaim default-sfpsl
+Status:
+  Conditions:
+    Type: Launched      Status: True
+    Type: Registered    Status: True
+    Type: Initialized   Status: True
+    Type: Ready         Status: True</code></pre>
+  <p>A NodeClaim is Karpenter's request for one machine. It is owned by its NodePool, and it owns the Node. Deleting the NodeClaim or the Node cascades to the other, and Karpenter drains the node first because it puts a finalizer on both. That is lesson 5's subject.</p>
+
+  <div class="hand">
+    <h3>✍️ Do it by hand</h3>
+    <p>A Deployment scales from 4 to 40 replicas. Each Pod requests <code>cpu: 500m</code>, <code>memory: 1Gi</code>. Existing nodes have room for 6 more Pods.</p>
+    <ol>
+      <li>How many Pods does kube-scheduler place immediately, and what happens to the rest?</li>
+      <li>The ReplicaSet creates the Pods over about 3 seconds. With default batching, roughly how many batches does Karpenter see?</li>
+      <li>Ten minutes later one new NodeClaim is <code>Launched</code> but not <code>Registered</code>. Name two likely causes and what Karpenter does at the 15 minute mark.</li>
+      <li>A second team's Pods have no resource requests. Why might their new node fill up and start evicting?</li>
+    </ol>
+    <details><summary>Show answer</summary>
+      <p>1) 36 new Pods; 6 fit on existing nodes. The other 30 are marked <code>Unschedulable</code> and stay Pending until a node exists for them.</p>
+      <p>2) One. Pods arrive far less than 1 s apart, so the idle timer never expires, and 3 s is inside the 10 s maximum. Karpenter solves all 30 together: 15 vCPU and 30 GiB plus overhead, which it can fit on one or two machines.</p>
+      <p>3) The instance booted but the kubelet could not join: a security group that blocks the API server, a bad AMI or user data, or a node IAM role the cluster does not recognise. After 15 minutes Karpenter deletes the NodeClaim and the instance and tries again, so the same failure repeats until the configuration is fixed.</p>
+      <p>4) Without requests the simulation counts their usage as zero, so it packs too many onto a small node. The real usage then exceeds the node's memory and the kubelet evicts Pods. Requests are the only input Karpenter has about size.</p>
+    </details>
+  </div>
+
+  <h2>Where this goes next</h2>
+  <p>Step 1 said Karpenter checks every Pod against every NodePool. Lesson 2 is how you write those NodePools: what they constrain, what they leave open, and why being too precise makes everything worse.</p>
+
+  <h2 id="references">Sources</h2>
+  <ul>
+    <li><a href="https://karpenter.sh/docs/concepts/">Karpenter concepts</a>: unschedulable Pods and the role of NodePools</li>
+    <li><a href="https://karpenter.sh/docs/concepts/nodeclaims/">NodeClaims</a>: the creation steps, the insufficient capacity path and the 15 minute registration timeout</li>
+    <li><a href="https://karpenter.sh/docs/reference/settings/">Settings</a>: batch idle and max duration</li>
+    <li><a href="https://karpenter.sh/docs/concepts/scheduling/">Scheduling</a>: which Pod constraints the simulation honours</li>
+    <li><a href="https://karpenter.sh/docs/troubleshooting/">Troubleshooting</a>: unspecified requests and bin-packing</li>
+  </ul>
+
+  <section id="quiz"></section>
+</main>
+<script type="application/json" id="quiz-data">
+[
+ {"q":"Which Pods does Karpenter try to provision capacity for?","options":["Every Pod in the cluster","Pods whose PodScheduled condition says Unschedulable","Pods using more CPU than they requested","Pods in namespaces labelled for Karpenter"],"answer":1,"why":"Karpenter acts only after kube-scheduler has failed to place a Pod on existing capacity and marked it Unschedulable. It never replaces the scheduler."},
+ {"q":"What does a shorter batch idle duration trade?","options":["Lower cost for slower scale-up","A slightly faster launch for smaller nodes","Fewer API calls for more Pending time","Nothing; it only changes logging"],"answer":1,"why":"A shorter window closes batches sooner, so the first Pod waits less, but each batch holds fewer Pods and the nodes bought for it are smaller."},
+ {"q":"A NodeClaim is Launched but never Registered. Where is the problem most likely?","options":["The NodePool requirements","Node bootstrap: networking, user data, AMI or node IAM role","kube-scheduler configuration","A PodDisruptionBudget"],"answer":1,"why":"Launched means the cloud created the instance. Not Registered means the kubelet never joined. After 15 minutes Karpenter deletes the instance and tries again."},
+ {"q":"Why does Karpenter not buy a second node for the same Pods while the first is still booting?","options":["It waits 15 minutes between launches","Its simulation counts in-flight NodeClaims as capacity","kube-scheduler tells it the node is coming","It cannot; that is a known bug"],"answer":1,"why":"Karpenter tracks the NodeClaims it has launched, including ones not yet Ready, and schedules Pods onto them in its simulation."},
+ {"q":"Pods without resource requests run on Karpenter nodes. What is the risk?","options":["Karpenter refuses to schedule them","The simulation treats them as free, packs too many on a node, and they get OOM-killed or evicted","They always get the largest instance type","Nothing, Karpenter measures real usage"],"answer":1,"why":"Requests are the only size information Karpenter has. It does not measure live usage when it chooses a machine."}
+]
+</script>
+<script src="lessons.js"></script>
+<script src="../../course.js"></script>
+<script>
+(function(){
+  const $=id=>document.getElementById(id);
+  const PODS=20, NODE_CPU=16, SVG_W=640, NS="http://www.w3.org/2000/svg";
+
+  // Group arrivals into batches using the same two rules as Karpenter:
+  // close when the idle gap is exceeded, or when the batch has been open for max.
+  function batches(gap,idle,max){
+    const out=[]; let cur=null;
+    for(let i=0;i<PODS;i++){
+      const t=i*gap;
+      if(cur && (t-cur.last>idle || t-cur.start>max)){ out.push(cur); cur=null; }
+      if(!cur) cur={start:t,last:t,pods:0};
+      cur.last=t; cur.pods++;
+    }
+    out.push(cur);
+    // a batch launches when it closes: idle after the last Pod, or at start+max
+    out.forEach(b=>{ b.close=Math.min(b.last+idle,b.start+max); b.nodes=Math.ceil(b.pods/NODE_CPU); });
+    return out;
+  }
+
+  function el(name,attrs,text){
+    const e=document.createElementNS(NS,name);
+    for(const k in attrs) e.setAttribute(k,attrs[k]);
+    if(text!==undefined) e.textContent=text;
+    return e;
+  }
+
+  function draw(){
+    const gap=+$("gap").value, idle=+$("idle").value, max=+$("max").value;
+    const bs=batches(gap,idle,max);
+    const end=Math.max(...bs.map(b=>b.close))+0.5;
+    const x=t=>20+t/end*(SVG_W-40);
+    const svg=$("timeline"); svg.replaceChildren();
+    svg.appendChild(el("line",{x1:20,y1:70,x2:SVG_W-20,y2:70,class:"line"}));
+    bs.forEach((b,i)=>{
+      const r=el("rect",{x:x(b.start)-3,y:44,width:Math.max(6,x(b.close)-x(b.start)+3),height:38,rx:4});
+      r.style.fill=i%2?"var(--note-soft)":"var(--signal-soft)";
+      r.style.stroke=i%2?"var(--note)":"var(--signal)";
+      svg.appendChild(r);
+      svg.appendChild(el("text",{x:x(b.close),y:100,"font-size":"10","text-anchor":"middle"},"▲"));
+    });
+    for(let i=0;i<PODS;i++){
+      svg.appendChild(el("circle",{cx:x(i*gap),cy:63,r:3.5,class:"acc"}));
+    }
+    svg.appendChild(el("text",{x:20,y:24,"font-size":"11"},"Pods arriving (dots), batches (bands), launch moments (▲)"));
+    svg.appendChild(el("text",{x:SVG_W-20,y:116,"font-size":"10","text-anchor":"end"},end.toFixed(1)+" s"));
+    svg.appendChild(el("text",{x:20,y:116,"font-size":"10"},"0 s"));
+
+    const nodes=bs.reduce((a,b)=>a+b.nodes,0);
+    const firstWait=bs[0].close-bs[0].start;
+    $("batchTally").innerHTML=
+      `<tr><th>Batches</th><td>${bs.length}</td></tr>`+
+      `<tr><th>Nodes launched</th><td>${nodes}</td></tr>`+
+      `<tr><th>Pods per node (average)</th><td>${(PODS/nodes).toFixed(1)}</td></tr>`+
+      `<tr><th>First Pod waits before launch</th><td>${firstWait.toFixed(1)} s</td></tr>`;
+    $("batchLog").textContent = bs.length===1
+      ? "One batch: Karpenter saw the whole burst and bought the fewest, largest nodes."
+      : bs.length===PODS
+        ? "Every Pod became its own batch, so every Pod got its own small node. Raising the idle duration would group them."
+        : `The Pods fell into ${bs.length} batches. Each closed when the idle gap was exceeded or the max duration was reached.`;
+  }
+  ["gap","idle","max"].forEach(id=>$(id).addEventListener("change",draw));
+  draw();
+})();
+</script>
+</body>
+</html>

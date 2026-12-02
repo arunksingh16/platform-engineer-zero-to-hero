@@ -261,6 +261,19 @@ svg .box{fill:var(--card);stroke:var(--line-strong);stroke-width:1.5}
 svg .acc{fill:var(--signal-fill)}
 svg .line{stroke:var(--muted);stroke-width:1.5;fill:none}
 
+/* search page and the header search link */
+.search-page main{max-width:850px}
+.search-box{margin:8px 0 6px}
+.search-box label{display:block;font-size:.85rem;margin-bottom:6px}
+.search-box input{width:100%;font-size:1.05rem;padding:12px 14px}
+.search-results{list-style:none;padding:0;margin:18px 0}
+.search-results li{background:var(--card);border:1px solid var(--line);border-radius:var(--r-panel);padding:13px 17px;margin:12px 0;box-shadow:var(--shadow)}
+.search-results li>a{font-weight:700;font-size:1.05rem}
+.search-results p{margin:.35em 0 0;font-size:.93rem;color:var(--muted)}
+.search-course{display:block;font:.75rem/1.5 var(--mono);color:var(--signal)}
+mark{background:var(--signal-soft);color:var(--ink);border-radius:2px;padding:0 .1em}
+.top .top-search{margin-left:auto;font-weight:400;color:var(--muted)}
+
 @keyframes pulse{0%,100%{opacity:.35}50%{opacity:1}}
 .pulse{animation:pulse 1.6s infinite}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}html{scroll-behavior:auto}}

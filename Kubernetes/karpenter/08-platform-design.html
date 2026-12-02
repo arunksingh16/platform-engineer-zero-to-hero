@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>8. Designing a Karpenter platform · Karpenter in production</title>
+<meta name="description" content="A reference NodePool layout for a multi-team platform, headroom and capacity buffers, tenancy and cost allocation, Karpenter versus Cluster Autoscaler, managed Karpenter on EKS Auto Mode and AKS node auto-provisioning, and other providers.">
+<link rel="stylesheet" href="../../style.css">
+</head>
+<body data-lesson="8">
+<main>
+  <span class="tag">Lesson 8</span>
+  <h1>Designing a Karpenter platform</h1>
+  <p class="lead">One NodePool is enough to start. A platform serving dozens of teams needs a small, deliberate set: each one a promise about cost, disruption and isolation that application teams can choose between. This lesson puts the course together into a design you could defend in a review.</p>
+
+  <div class="goal">
+    <h3>By the end you can…</h3>
+    Propose a NodePool layout for a multi-team cluster and justify every pool, provide headroom for fast scale-up, isolate tenants and allocate cost, decide between Karpenter and the Cluster Autoscaler, and explain what changes on EKS Auto Mode, AKS node auto-provisioning and other providers.
+  </div>
+
+  <h2>Design principle: few pools, each a contract</h2>
+  <p>The docs note that <q>most use cases are addressed with a single NodePool for multiple teams</q>, and that extra NodePools earn their place by isolating billing, constraining hardware or changing disruption behaviour. Every pool you add splits bin-packing and adds configuration to keep in sync, so each needs a reason a reviewer would accept.</p>
+
+  <h2>A reference layout</h2>
+  <table>
+    <tr><th>Pool</th><th>Capacity</th><th>Disruption</th><th>How workloads get there</th><th>Why it exists</th></tr>
+    <tr><td><em>(not Karpenter)</em> system</td><td>Small managed node group or Fargate</td><td>Managed separately</td><td>Karpenter, CoreDNS, admission webhooks</td><td>Karpenter must never manage its own nodes</td></tr>
+    <tr><td><code>general</code></td><td>spot + on-demand, c/m/r gen 6+, amd64 + arm64, <code>minValues</code></td><td><code>WhenEmptyOrUnderutilized</code>, <code>consolidateAfter: 2m</code>, 10% budget, <code>Drifted</code> 2</td><td>Default; no selector needed</td><td>Most stateless services, the cheapest home</td></tr>
+    <tr><td><code>steady</code></td><td>on-demand only</td><td><code>Balanced</code>, <code>consolidateAfter: 30m</code>, business-hours <code>Underutilized</code> freeze</td><td>Required label plus a taint the workload tolerates</td><td>Stateful sets, singletons, slow-starting services</td></tr>
+    <tr><td><code>batch</code></td><td>spot first, broad types</td><td><code>WhenEmpty</code>; jobs use <code>do-not-disrupt: "6h"</code></td><td>Taint and toleration</td><td>Work that must finish once started</td></tr>
+    <tr><td><code>gpu</code></td><td>GPU families, reserved then on-demand</td><td><code>WhenEmpty</code>, low drift budget, long <code>terminationGracePeriod</code></td><td><code>nvidia.com/gpu</code> taint</td><td>Expensive hardware nobody should get by accident</td></tr>
+    <tr><td><code>committed</code></td><td>instance types covered by a Savings Plan</td><td>as <code>general</code></td><td>High weight, CPU limit equal to the commitment</td><td>Use what you already paid for first</td></tr>
+  </table>
+  <p>Every pool has <code>limits</code>, <code>expireAfter</code> and <code>terminationGracePeriod</code>. Every pool except <code>general</code> is reached through an explicit opt-in (a taint the workload tolerates, or a required label), so NodePools stay mutually exclusive and nobody lands on GPU capacity by matching a wildcard.</p>
+
+  <div class="callout">
+    <h3>Teacher's note</h3>
+    <p>Think of pools as a menu, not a building plan. Application teams do not choose instance types. They choose a promise: "cheap and may move" (<code>general</code>), "stays put during the day" (<code>steady</code>), "will not be interrupted once started" (<code>batch</code>). The platform team decides what machines keep each promise and can change them without anyone editing a Deployment.</p>
+  </div>
+
+  <h2>Headroom: scaling faster than a node boots</h2>
+  <p>A new node takes on the order of a minute to become ready. For a latency-sensitive service that minute can matter. Two patterns keep spare room ready:</p>
+  <ul>
+    <li><strong>Overprovisioning with placeholder Pods.</strong> A Deployment of low-priority Pods running a pause container reserves capacity. When a real Pod needs room it preempts a placeholder, which goes Pending and makes Karpenter buy a node in the background. It works with any autoscaler and is well understood.</li>
+    <li><strong>CapacityBuffers</strong> (behind the <code>CapacityBuffer</code> feature gate, early-stage API shared with the Cluster Autoscaler). Instead of real placeholder Pods, a buffer declares virtual Pods from a PodTemplate that exist only in Karpenter's simulation. Karpenter keeps capacity for them and refills it when real workloads consume it. It removes the placeholder Deployment and its priority classes, at the cost of using a young API.</li>
+  </ul>
+  <p>For capacity you must hold even when nothing uses it, such as a reserved GPU block, a static NodePool (<code>spec.replicas</code>, alpha) is the simpler tool.</p>
+
+  <h2>Tenancy and cost</h2>
+  <ul>
+    <li><strong>Who can create NodePools.</strong> Only the platform. A team that can create a NodePool can create one with no limits and every GPU type. Enforce it with RBAC and admission policy.</li>
+    <li><strong>Cost allocation.</strong> Template labels go on every node, and EC2NodeClass <code>tags</code> go on every instance and volume. A team- or pool-level tag turns the cloud bill into a per-pool report without guesswork. Karpenter also exports cost and usage metrics per NodePool.</li>
+    <li><strong>Hard isolation.</strong> When a team must not share nodes (compliance, noisy neighbours), give it its own NodePool with a taint, and inject the matching toleration and node selector into that team's namespaces with admission policy so they cannot opt out or opt into someone else's pool.</li>
+    <li><strong>Per-team limits.</strong> Limits are per NodePool, so a dedicated pool gives you a per-team ceiling for free; a shared pool needs ResourceQuotas on namespaces instead.</li>
+  </ul>
+
+  <h2>Karpenter or the Cluster Autoscaler?</h2>
+  <table>
+    <tr><th>Prefer Karpenter when</th><th>Prefer the Cluster Autoscaler when</th></tr>
+    <tr><td>Workloads vary in shape, so node groups multiply</td><td>A few uniform node groups already fit everything</td></tr>
+    <tr><td>You want spot with wide diversification and fast fallback</td><td>Your provider has no Karpenter implementation you trust in production</td></tr>
+    <tr><td>You want cost-driven consolidation and node replacement</td><td>Workloads cannot tolerate being moved, and you would run <code>WhenEmpty</code> everywhere anyway</td></tr>
+    <tr><td>You want node image and Kubernetes upgrades to roll automatically through drift</td><td>Change control requires node groups and images to change only by a manual step</td></tr>
+  </table>
+  <p>The two should not manage the same nodes. A common migration runs both, with Karpenter on new NodePools and the Cluster Autoscaler scaling the old groups down as workloads move.</p>
+
+  <h2>Managed Karpenter</h2>
+  <h3>EKS Auto Mode (AWS)</h3>
+  <p>AWS runs the node-provisioning controller for you. NodePools are still <code>karpenter.sh/v1</code>, but they reference a <code>NodeClass</code> in the <code>eks.amazonaws.com</code> group instead of an EC2NodeClass. Differences to know: the built-in <code>system</code> and <code>general-purpose</code> NodePools can be enabled or disabled but not modified; node lifetime is capped at 21 days; Auto Mode releases a new node image roughly weekly and nodes drift onto it; and node labels use an <code>eks.amazonaws.com/</code> prefix that differs from self-managed Karpenter's. AWS documents a side-by-side migration from self-managed Karpenter: enable Auto Mode, create a tainted Auto Mode NodePool, move workloads by adding a toleration and the <code>eks.amazonaws.com/compute-type: auto</code> selector, then remove the old NodePools and uninstall Karpenter.</p>
+
+  <h3>AKS node auto-provisioning (Azure)</h3>
+  <p>Microsoft describes node auto-provisioning (NAP) as deploying, configuring and managing Karpenter on AKS, based on the open-source Karpenter and AKS provider projects. You write <code>NodePool</code> and <code>AKSNodeClass</code> resources. Microsoft's documentation lists limitations, including: Windows node pools are not supported; the cluster needs a managed identity rather than a service principal; a NAP cluster cannot be stopped; the egress outbound type cannot be changed after creation; and in a custom virtual network a Standard Load Balancer is required. The <a href="../aks/06-scaling-and-cost.html">AKS scaling and cost lesson</a> covers how NAP fits alongside AKS's other autoscaling options.</p>
+
+  <div class="callout">
+    <h3>What managed changes, and what it does not</h3>
+    <p>Managed Karpenter removes the controller from your on-call list: no Helm upgrades, no CRD drift, no controller placement. It does not remove anything else in this course. Consolidation still moves your Pods, PDBs still block drains, budgets still decide rollout pace, and the zonal volume trap still exists. You also give up some control: fixed node lifetimes, provider-chosen images and fewer NodeClass knobs.</p>
+  </div>
+
+  <h3>Other providers</h3>
+  <p>The core is the Kubernetes SIG Autoscaling project <code>kubernetes-sigs/karpenter</code>. Its README lists implementations for AWS, Azure, Alibaba Cloud, Cluster API, GCP, IBM Cloud, Oracle Cloud Infrastructure, Proxmox, Hetzner and several smaller clouds, some marked alpha or beta and many community-maintained. NodePool, NodeClaim, consolidation, disruption and budgets behave the same; the NodeClass, pricing data and interruption handling are whatever that provider implemented. Check each provider's maturity before betting production on it.</p>
+
+  <div class="callout">
+    <h3>Engineer's note</h3>
+    <p>The design review questions that matter most: What is the most expensive thing any single Pod spec could cause this cluster to buy, and what limit stops it? Which pools can a team reach without the platform's approval? How long can a node live, and how long can a drain take? If a bad AMI ships, how many nodes are affected before someone notices, and what is the one-line change that pauses it? Who gets paged when <code>karpenter_scheduler_unschedulable_pods_count</code> stays above zero? If the answers are written down next to the NodePool YAML, the design is ready.</p>
+  </div>
+
+  <div class="hand">
+    <h3>✍️ Do it by hand: a design review</h3>
+    <p>A team proposes this for a new production cluster: one NodePool, spot only, <code>instance-type In [m5.xlarge]</code>, no limits, <code>consolidateAfter: 0s</code>, AMI alias <code>al2023@latest</code>, and Karpenter running on its own nodes. Their services include a three-replica database StatefulSet and a nightly 4-hour report job.</p>
+    <ol>
+      <li>List at least five problems, each with the lesson it comes from.</li>
+      <li>Sketch a better layout in one sentence per pool.</li>
+    </ol>
+    <details><summary>Show answer</summary>
+      <p>1) A single spot instance type invites insufficient capacity and Pending Pods (lesson 3). No limits means a runaway workload can buy without bound (lesson 2). <code>@latest</code> in production rolls untested AMIs across the fleet (lesson 6). The controller on its own nodes can consolidate itself away (lesson 6). The database on spot only, with zonal volumes, risks the zonal trap and frequent restarts (lessons 3 and 7). The report job can be consolidated mid-run with <code>WhenEmptyOrUnderutilized</code> and <code>0s</code> (lesson 4). No <code>terminationGracePeriod</code> leaves drains unbounded (lesson 5).</p>
+      <p>2) A managed node group for Karpenter and system add-ons. <code>general</code>: spot and on-demand, broad c/m/r types with <code>minValues</code>, limits, pinned AMI, <code>consolidateAfter</code> of a few minutes. <code>steady</code>: on-demand, <code>Balanced</code>, tainted, for the database, which also gets a PDB allowing one disruption. <code>batch</code>: spot with on-demand fallback, <code>WhenEmpty</code>, and the report job annotated <code>do-not-disrupt: "5h"</code>. Every pool gets <code>expireAfter</code>, <code>terminationGracePeriod</code> and a small <code>Drifted</code> budget.</p>
+    </details>
+  </div>
+
+  <h2>Where to go from here</h2>
+  <p>Go back to <a href="../07-node-autoscaling.html">lesson 7 of the Kubernetes course</a> and its stepped widget: every button now has a lesson's worth of detail behind it. For the surrounding operations work, the <a href="../production/09-capacity-and-scheduling.html">capacity and scheduling module</a> of the production handbook covers quotas, priority and capacity planning at fleet scale.</p>
+
+  <h2 id="references">Sources</h2>
+  <ul>
+    <li><a href="https://karpenter.sh/docs/concepts/">Karpenter concepts</a>: multiple NodePools and the Cluster Autoscaler comparison</li>
+    <li><a href="https://karpenter.sh/docs/concepts/capacitybuffers/">CapacityBuffers</a> and <a href="https://karpenter.sh/docs/concepts/nodepools/#specreplicas">static NodePools</a></li>
+    <li><a href="https://karpenter.sh/docs/concepts/scheduling/">Scheduling</a>: weighted NodePools and Savings Plans</li>
+    <li><a href="https://karpenter.sh/docs/reference/metrics/">Metrics reference</a>: NodePool usage and cost metrics</li>
+    <li><a href="https://docs.aws.amazon.com/eks/latest/userguide/create-node-pool.html">AWS: create a NodePool for EKS Auto Mode</a> and <a href="https://docs.aws.amazon.com/eks/latest/userguide/auto-migrate-karpenter.html">migrate from Karpenter to Auto Mode</a></li>
+    <li><a href="https://learn.microsoft.com/azure/aks/node-auto-provisioning">Microsoft: node auto-provisioning in AKS</a> and <a href="https://learn.microsoft.com/azure/aks/node-auto-provisioning-aksnodeclass">AKSNodeClass</a></li>
+    <li><a href="https://github.com/kubernetes-sigs/karpenter">kubernetes-sigs/karpenter</a>: the vendor-neutral core and the list of providers</li>
+  </ul>
+
+  <section id="quiz"></section>
+</main>
+<script type="application/json" id="quiz-data">
+[
+ {"q":"What should justify adding another NodePool?","options":["Each team should have one by default","A real difference in billing isolation, hardware or disruption behaviour","More pools always pack better","Kubernetes requires one per namespace"],"answer":1,"why":"Each pool splits bin-packing and adds configuration, so it needs a reason a reviewer would accept."},
+ {"q":"How do placeholder (overprovisioning) Pods give fast scale-up?","options":["They make nodes boot faster","Real Pods preempt them immediately, and the evicted placeholders trigger Karpenter to buy a node in the background","They disable consolidation","They raise NodePool weight"],"answer":1,"why":"The spare room is already there; the replacement capacity is bought while traffic is being served."},
+ {"q":"In EKS Auto Mode, what does a NodePool reference instead of an EC2NodeClass?","options":["A ConfigMap","A NodeClass in the eks.amazonaws.com group","An Auto Scaling group","Nothing"],"answer":1,"why":"Auto Mode keeps the karpenter.sh/v1 NodePool but uses its own NodeClass."},
+ {"q":"Which is listed by Microsoft as a limitation of AKS node auto-provisioning?","options":["No Linux support","Windows node pools are not supported","No spot support","NodePools are not used"],"answer":1,"why":"Microsoft's documentation lists Windows node pools, service principals and stopping the cluster among NAP's limitations."},
+ {"q":"What does managed Karpenter NOT take off your plate?","options":["Upgrading the controller","Upgrading the CRDs","PDB design, disruption budgets and workload readiness for node churn","Placing the controller"],"answer":2,"why":"The controller becomes the provider's job; how your workloads behave when nodes move is still yours."}
+]
+</script>
+<script src="lessons.js"></script>
+<script src="../../course.js"></script>
+</body>
+</html>

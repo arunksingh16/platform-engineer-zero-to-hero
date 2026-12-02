@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>4. Consolidation · Karpenter in production</title>
+<meta name="description" content="Karpenter consolidation in depth: delete versus replace, empty, multi-node and single-node consolidation, the WhenEmpty, Balanced and WhenEmptyOrUnderutilized policies, consolidateAfter, spot-to-spot and what blocks it.">
+<link rel="stylesheet" href="../../style.css">
+</head>
+<body data-lesson="4">
+<main>
+  <span class="tag">Lesson 4</span>
+  <h1>Consolidation</h1>
+  <p class="lead">Provisioning buys what the Pending Pods need. A few hours later traffic falls, replicas scale in, and the cluster is full of half-empty machines. Consolidation is Karpenter repacking the cluster to remove them. It is where most of the savings come from, and every saving is paid for by evicting someone's Pods.</p>
+
+  <div class="goal">
+    <h3>By the end you can…</h3>
+    Describe the two consolidation actions and the three passes Karpenter runs, choose between the three consolidation policies, set <code>consolidateAfter</code> sensibly, explain why spot-to-spot replacement needs flexibility, and diagnose a node that "should" have been consolidated but was not.
+  </div>
+
+  <h2>Two actions</h2>
+  <ul>
+    <li><strong>Delete.</strong> <q>A node is eligible for deletion if all of its pods can run on free capacity of other nodes in the cluster.</q></li>
+    <li><strong>Replace.</strong> <q>A node can be replaced if all of its pods can run on a combination of free capacity of other nodes in the cluster and a single lower price replacement node.</q></li>
+  </ul>
+  <p>Replace is the move that surprises people: a perfectly healthy 8 vCPU node that is now running 2 vCPU of Pods gets swapped for a 2 vCPU node, because it is cheaper.</p>
+
+  <h2>Three passes, in order</h2>
+  <ol>
+    <li><strong>Empty node consolidation</strong>: delete any entirely empty nodes, in parallel.</li>
+    <li><strong>Multi-node consolidation</strong>: try to delete two or more nodes at once, possibly launching one replacement cheaper than all of them together. Checking every combination is impractical, so Karpenter uses a heuristic to pick likely sets.</li>
+    <li><strong>Single-node consolidation</strong>: try each node on its own, deleting it or replacing it with one cheaper node.</li>
+  </ol>
+  <p>When several nodes are candidates, Karpenter prefers the one whose removal disrupts least: nodes running fewer Pods, nodes that will expire soon anyway, and nodes running lower-priority Pods.</p>
+  <p>Every action follows the same safe sequence, shared with drift (lesson 5): taint the node <code>karpenter.sh/disrupted:NoSchedule</code>, launch any replacement and <em>wait for it to be ready</em>, then delete the old node and let the termination controller drain it through the Eviction API, which respects PodDisruptionBudgets. If the replacement fails to initialise, the taint is removed and nothing is evicted.</p>
+
+  <h2>The three policies</h2>
+  <table>
+    <tr><th><code>consolidationPolicy</code></th><th>Considers</th><th>Use when</th></tr>
+    <tr><td><code>WhenEmpty</code></td><td>Only nodes with nothing but DaemonSet-like Pods on them</td><td>You want the least churn: nothing running is ever moved to save money. Common for stateful or batch pools.</td></tr>
+    <tr><td><code>Balanced</code> <span class="muted">(v1.14+)</span></td><td>Any node, but an action is taken only when its cost saving is large enough relative to the Pods it disrupts</td><td>You want most of the savings without marginal moves that evict many Pods to save very little.</td></tr>
+    <tr><td><code>WhenEmptyOrUnderutilized</code> <span class="muted">(default)</span></td><td>Any node that can be removed or replaced to reduce cost</td><td>You want the lowest cost and your workloads tolerate being moved.</td></tr>
+  </table>
+  <p>For <code>Balanced</code>, every Pod counts equally by default, so the score is roughly "share of the NodePool's cost saved" against "share of the NodePool's Pods evicted"; higher-priority Pods weigh more. Approved actions emit a <code>ConsolidationApproved</code> event with the score, and decisions are exported as the <code>karpenter_consolidation_score</code> metric, so you can see why an action was or was not taken.</p>
+
+  <h2>consolidateAfter: let the dust settle</h2>
+  <p><code>consolidateAfter</code> is how long a node must be stable before it is a candidate. The timer resets whenever a Pod is added to or removed from the node. The default is <code>0s</code>, which is aggressive. Setting <code>Never</code> turns consolidation off for that NodePool.</p>
+  <p>A value of a few minutes avoids the classic flap: a Deployment scales in, Karpenter removes a node, the HPA scales out again two minutes later, and Karpenter buys the node back. Each cycle evicts Pods and costs a node boot.</p>
+
+  <h2>Lab: repack a cluster</h2>
+  <div class="widget">
+    <h3>Consolidation, stepped</h3>
+    <p class="muted">Each square is a 1 vCPU Pod. Node prices are invented and proportional to size: 2, 4, 8 or 16 vCPU. "Run consolidation" performs one action, as Karpenter does, using the policy you choose. The Balanced rule here is simplified to "the share of cost saved must be at least the share of Pods evicted".</p>
+    <div class="row">
+      <label for="policy">Policy</label>
+      <select id="policy">
+        <option value="empty">WhenEmpty</option>
+        <option value="balanced">Balanced</option>
+        <option value="under" selected>WhenEmptyOrUnderutilized</option>
+      </select>
+      <label><input type="checkbox" id="pdb"> node-2 runs a Pod whose PDB allows 0 disruptions</label>
+    </div>
+    <svg viewBox="0 0 640 110" width="100%" role="img" aria-label="Nodes with their Pods" id="cons"></svg>
+    <div class="row">
+      <button id="scaleIn">Scale in: remove 3 Pods</button>
+      <button id="consolidate">Run consolidation</button>
+      <button class="ghost" id="reset4">Reset</button>
+    </div>
+    <table id="consTally"></table>
+    <p id="consLog" aria-live="polite" class="muted"></p>
+  </div>
+
+  <div class="callout">
+    <h3>Teacher's note</h3>
+    <p>Consolidation is moving house to a smaller flat. You only do it if everything you own fits in the new place, you only do it after the new flat is ready, and you do not do it every time you throw out a chair. <code>consolidateAfter</code> is "wait until the clear-out is finished", the replacement-first rule is "get the keys before handing back the old ones", and a PDB is the piano that cannot be moved until the movers have a second person.</p>
+  </div>
+
+  <h2>Spot consolidation</h2>
+  <p>Deleting spot nodes is on by default. <strong>Replacing</strong> a spot node with a cheaper spot node is not; it needs the <code>SpotToSpotConsolidation</code> feature gate (alpha). The reason is a "race to the bottom": the cheapest spot type is often the one most likely to be interrupted. So Karpenter only does a single-node spot-to-spot replacement when it can launch the replacement with <strong>at least 15 instance type options</strong> cheaper than the current node, keeping enough flexibility that the new node is likely to be as available as the old one. Multi-node spot consolidation does not need that minimum.</p>
+
+  <h2>Why a node is not consolidated</h2>
+  <p>Karpenter tells you. When consolidation is enabled it emits <code>Unconsolidatable</code> events on nodes it has looked at, for example:</p>
+  <pre><code>Normal  Unconsolidatable  66s  karpenter  pdb default/inflate-pdb prevents pod evictions
+Normal  Unconsolidatable  33s  karpenter  can't replace with a lower-priced node</code></pre>
+  <table>
+    <tr><th>Cause</th><th>What to do</th></tr>
+    <tr><td>A PDB with zero allowed disruptions</td><td>PDBs with <code>maxUnavailable: 0</code> or <code>minAvailable</code> equal to the replica count block every voluntary move. Allow at least one.</td></tr>
+    <tr><td>A Pod annotated <code>karpenter.sh/do-not-disrupt</code></td><td>Intended for jobs that must finish. Use the duration form (<code>"30m"</code>) where possible so it expires.</td></tr>
+    <tr><td>Preferred anti-affinity or topology spread</td><td>The docs warn these <q>can reduce the effectiveness of consolidation</q>: Karpenter tries to keep preferences satisfied, so it may not move Pods that kube-scheduler could fit elsewhere.</td></tr>
+    <tr><td>No cheaper replacement exists</td><td>The node is already the cheapest shape for what it runs, often because the NodePool allows few instance types.</td></tr>
+    <tr><td><code>consolidateAfter</code> keeps resetting</td><td>A CronJob or a chatty autoscaler adds and removes Pods every few minutes.</td></tr>
+    <tr><td>Static NodePool, or budget of 0</td><td>Static NodePools are never consolidated; a <code>nodes: "0"</code> budget pauses it (lesson 5).</td></tr>
+  </table>
+
+  <h2>Two "extra node" mysteries</h2>
+  <ul>
+    <li><strong>A node appears during a rollout and vanishes later.</strong> Consolidation packs nodes tightly, so a Deployment rollout with the default <code>maxSurge: 25%</code> has nowhere to put its surge Pods. Karpenter buys a node for them and removes it once the rollout finishes. Expected, but on very large Deployments worth tuning <code>maxSurge</code>.</li>
+    <li><strong>Several nodes launch for a spread, then most are removed.</strong> Karpenter launched one node per zone to satisfy a <em>preferred</em> zonal spread. The first node to become ready had room for all the Pods and kube-scheduler, which cannot see nodes that are still booting, put them all there. The others are empty on arrival. The fix is a required spread with <code>minDomains</code>, covered in lesson 7.</li>
+  </ul>
+
+  <div class="callout">
+    <h3>Engineer's note</h3>
+    <p>Consolidation savings are real: they come from removing the slack that every node-group cluster carries. The cost is that Pods move often, so the cluster becomes a continuous test of your graceful-shutdown handling. Platform teams that do this well publish a short contract for application teams: handle SIGTERM and drain in-flight work, run at least two replicas with a PDB that allows one disruption, set realistic requests, keep startup under a minute. Teams that cannot meet it go to a NodePool with <code>WhenEmpty</code> or <code>Balanced</code> and a longer <code>consolidateAfter</code>, and pay a little more for it. Making that trade explicit, per NodePool, is better than one global setting that is wrong for half the workloads.</p>
+  </div>
+
+  <div class="hand">
+    <h3>✍️ Do it by hand</h3>
+    <p>Three nodes: A is 8 vCPU running 2 vCPU of Pods, B is 8 vCPU running 6 vCPU, C is 4 vCPU running 1 vCPU. Prices are proportional to vCPU. Policy is <code>WhenEmptyOrUnderutilized</code>, no PDBs block anything.</p>
+    <ol>
+      <li>Which pass acts first, and on what?</li>
+      <li>Could A be deleted outright? Could it be replaced?</li>
+      <li>The same cluster uses <code>WhenEmpty</code>. What happens?</li>
+      <li>A runs a Pod with <code>karpenter.sh/do-not-disrupt: "true"</code>. What changes?</li>
+    </ol>
+    <details><summary>Show answer</summary>
+      <p>1) No node is empty, so the empty pass does nothing. Multi-node consolidation looks at sets: A and C together run 3 vCPU and B has 2 vCPU free, so they cannot both simply be deleted, but A and C (12 vCPU of cost) could be replaced by one 2 vCPU node plus B's spare room. That is a large saving and a likely first action.</p>
+      <p>2) Deleted: A's 2 vCPU must fit in free capacity elsewhere. B has 2 free and C has 3 free, so yes, A can be deleted. Replace is not needed for A alone, but the multi-node action above saves more.</p>
+      <p>3) Nothing. No node is empty, so <code>WhenEmpty</code> never moves running Pods.</p>
+      <p>4) A is excluded from consolidation entirely while that Pod runs. Karpenter can still consolidate C, for example by moving its Pod to B.</p>
+    </details>
+  </div>
+
+  <h2>Where this goes next</h2>
+  <p>Consolidation is one of several reasons a node is taken away. Lesson 5 covers the others (drift, expiry, interruption, repair), the controller that drains nodes, and the budgets that keep it all at a pace you choose.</p>
+
+  <h2 id="references">Sources</h2>
+  <ul>
+    <li><a href="https://karpenter.sh/docs/concepts/disruption/#consolidation">Disruption: consolidation</a>, including Balanced, spot consolidation and Unconsolidatable events</li>
+    <li><a href="https://karpenter.sh/docs/concepts/disruption/#disruption-controller">Disruption controller</a>: the taint, pre-spin and delete sequence</li>
+    <li><a href="https://karpenter.sh/docs/upgrading/upgrade-guide/">Upgrade guide</a>: Balanced added in v1.14</li>
+    <li><a href="https://karpenter.sh/docs/faq/">FAQ</a>: surge nodes during rollouts and nodes consolidated right after launch</li>
+    <li><a href="https://karpenter.sh/docs/reference/settings/">Settings</a>: the SpotToSpotConsolidation feature gate</li>
+  </ul>
+
+  <section id="quiz"></section>
+</main>
+<script type="application/json" id="quiz-data">
+[
+ {"q":"When can Karpenter replace a node rather than delete it?","options":["When the node is unhealthy","When its Pods fit on free capacity elsewhere plus one cheaper new node","Whenever a newer AMI exists","Only on spot"],"answer":1,"why":"Replace means one cheaper machine takes over whatever the rest of the cluster cannot absorb."},
+ {"q":"What is the default consolidationPolicy and consolidateAfter?","options":["WhenEmpty and 5m","WhenEmptyOrUnderutilized and 0s","Balanced and 1m","There is no default; consolidation is off"],"answer":1,"why":"Karpenter defaults to the most aggressive setting. Many production NodePools raise consolidateAfter."},
+ {"q":"Why does single-node spot-to-spot replacement require at least 15 cheaper instance type options?","options":["EC2 Fleet rejects fewer","To avoid racing down to the cheapest, most interruptible spot type","It is a licensing limit","It speeds up the simulation"],"answer":1,"why":"Keeping flexibility means the replacement is likely to be as available as the node it replaces."},
+ {"q":"What does Karpenter do before deleting a node it is replacing?","options":["Nothing, it deletes and then launches","Taints it, launches the replacement and waits for it to be ready","Asks kube-scheduler for permission","Disables the PDBs on the node"],"answer":1,"why":"Replacement first means Pods always have somewhere to go. If the replacement never initialises, the old node is untainted and kept."},
+ {"q":"A node should have been consolidated but was not. What is the quickest first check?","options":["Restart Karpenter","Read the node's Unconsolidatable events","Delete the NodePool","Raise the batch duration"],"answer":1,"why":"Karpenter records why it skipped a node: a blocking PDB, do-not-disrupt, no cheaper replacement and so on."}
+]
+</script>
+<script src="lessons.js"></script>
+<script src="../../course.js"></script>
+<script>
+(function(){
+  const $=id=>document.getElementById(id);
+  const NS="http://www.w3.org/2000/svg", SIZES=[2,4,8,16];
+  let nodes,nextId;
+  const price=size=>size;                         // proportional to vCPU, invented units
+  const used=n=>n.pods, free=n=>n.size-n.pods;
+  function reset(){
+    nodes=[{id:1,size:8,pods:6},{id:2,size:8,pods:5},{id:3,size:4,pods:3},{id:4,size:4,pods:2}];
+    nextId=5;
+    $("consLog").textContent="Four nodes after a busy afternoon. Scale in, then run consolidation.";
+    draw();
+  }
+  function el(name,attrs,text){const e=document.createElementNS(NS,name);for(const k in attrs)e.setAttribute(k,attrs[k]);if(text!==undefined)e.textContent=text;return e;}
+  function draw(){
+    const svg=$("cons"); svg.replaceChildren();
+    let x=10;
+    nodes.forEach(n=>{
+      const cols=n.size>8?8:4, rows=Math.ceil(n.size/cols), w=Math.max(cols*16+12,104);
+      const r=el("rect",{x,y:24,width:w,height:rows*16+12,rx:4,class:"box"});
+      if(n.pods===0){ r.style.stroke="var(--bad)"; r.style.strokeDasharray="4 3"; }
+      svg.appendChild(r);
+      svg.appendChild(el("text",{x:x+w/2,y:16,"font-size":"10","text-anchor":"middle"},`node-${n.id} · ${n.size}`+(n.id===2&&$("pdb").checked?" · PDB":"")));
+      for(let i=0;i<n.size;i++){
+        const c=el("rect",{x:x+6+(i%cols)*16,y:30+Math.floor(i/cols)*16,width:13,height:13,rx:2});
+        c.style.fill=i<n.pods?"var(--signal-fill)":"var(--code)";
+        svg.appendChild(c);
+      }
+      x+=w+12;
+    });
+    const total=nodes.reduce((a,n)=>a+price(n.size),0), pods=nodes.reduce((a,n)=>a+n.pods,0);
+    $("consTally").innerHTML=`<tr><th>Nodes</th><td>${nodes.length}</td></tr><tr><th>Pods</th><td>${pods}</td></tr>`+
+      `<tr><th>Cost (units/h)</th><td>${total}</td></tr><tr><th>Utilisation</th><td>${Math.round(pods/nodes.reduce((a,n)=>a+n.size,0)*100)}%</td></tr>`;
+  }
+  const blocked=n=>n.id===2&&$("pdb").checked;
+  // Can these Pods fit in free capacity of the other nodes (first fit, Pods are all 1 vCPU)?
+  const roomElsewhere=n=>nodes.filter(m=>m!==n).reduce((a,m)=>a+free(m),0);
+  function smallestFor(p){ return SIZES.find(s=>s>=p); }
+
+  $("scaleIn").onclick=()=>{
+    let k=3;
+    for(const n of [...nodes].sort((a,b)=>a.id-b.id)){ while(k>0&&n.pods>0&&!(n.id===1&&n.pods<=3)){ n.pods--; k--; } }
+    draw(); $("consLog").textContent="Three replicas scaled in. Nodes now have slack.";
+  };
+
+  $("consolidate").onclick=()=>{
+    const policy=$("policy").value;
+    const totalCost=nodes.reduce((a,n)=>a+price(n.size),0), totalPods=nodes.reduce((a,n)=>a+n.pods,0)||1;
+    // pass 1: empty nodes
+    const empty=nodes.filter(n=>n.pods===0);
+    if(empty.length){
+      nodes=nodes.filter(n=>n.pods>0); draw();
+      $("consLog").innerHTML=`<strong class="ok">Empty node consolidation.</strong> Deleted ${empty.map(n=>"node-"+n.id).join(", ")} in parallel. No Pods were moved.`;
+      return;
+    }
+    if(policy==="empty"){ $("consLog").textContent="WhenEmpty: no node is empty, so nothing running is moved. Cost stays as it is."; return; }
+    // candidates: fewest Pods first, as Karpenter prefers the least disruptive node
+    const cands=nodes.filter(n=>!blocked(n)).sort((a,b)=>a.pods-b.pods||a.size-b.size);
+    const skipped=nodes.filter(blocked).map(n=>`node-${n.id}: Unconsolidatable, pdb prevents pod evictions`);
+    for(const n of cands){
+      const savingsDel=price(n.size)/totalCost, disruption=n.pods/totalPods;
+      if(n.pods<=roomElsewhere(n)){
+        if(policy==="balanced"&&savingsDel<disruption){ skipped.push(`node-${n.id}: delete would save ${Math.round(savingsDel*100)}% for ${Math.round(disruption*100)}% of Pods, below the Balanced threshold`); continue; }
+        let move=n.pods;
+        nodes.filter(m=>m!==n).sort((a,b)=>free(a)-free(b)).forEach(m=>{const t=Math.min(free(m),move); m.pods+=t; move-=t;});
+        nodes=nodes.filter(m=>m!==n); draw();
+        $("consLog").innerHTML=(skipped.length?skipped.join("<br>")+"<br>":"")+`<strong class="ok">Deleted node-${n.id}.</strong> Its ${n.pods} Pod(s) fitted in free capacity elsewhere, so they were evicted and rescheduled there.`;
+        return;
+      }
+      const s=smallestFor(n.pods);
+      if(s&&price(s)<price(n.size)){
+        const savingsRep=(price(n.size)-price(s))/totalCost;
+        if(policy==="balanced"&&savingsRep<disruption){ skipped.push(`node-${n.id}: replace would save ${Math.round(savingsRep*100)}% for ${Math.round(disruption*100)}% of Pods, below the Balanced threshold`); continue; }
+        const id=nextId++;
+        nodes=nodes.map(m=>m===n?{id,size:s,pods:n.pods}:m); draw();
+        $("consLog").innerHTML=(skipped.length?skipped.join("<br>")+"<br>":"")+`<strong class="ok">Replaced node-${n.id} (${n.size} vCPU) with node-${id} (${s} vCPU).</strong> The replacement was launched and ready before node-${n.id} was drained.`;
+        return;
+      }
+      skipped.push(`node-${n.id}: can't replace with a lower-priced node`);
+    }
+    $("consLog").innerHTML=(skipped.length?skipped.join("<br>")+"<br>":"")+"Nothing to do: every node is either needed or blocked.";
+  };
+  $("reset4").onclick=reset;
+  $("pdb").addEventListener("change",draw);
+  reset();
+})();
+</script>
+</body>
+</html>

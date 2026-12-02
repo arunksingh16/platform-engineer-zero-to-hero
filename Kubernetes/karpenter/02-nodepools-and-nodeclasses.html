@@ -1,0 +1,434 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>2. NodePools and NodeClasses · Karpenter in production</title>
+<meta name="description" content="The karpenter.sh/v1 NodePool and the EC2NodeClass: layered constraints, requirements and operators, minValues, taints and startup taints, limits, weights, static NodePools and status conditions.">
+<link rel="stylesheet" href="../../style.css">
+</head>
+<body data-lesson="2">
+<main>
+  <span class="tag">Lesson 2</span>
+  <h1>NodePools and NodeClasses</h1>
+  <p class="lead">A node group says "make machines exactly like this". A NodePool says "you may make any machine inside these lines". That shift is the whole point of Karpenter, and the most common way teams waste it is by drawing the lines so tightly that only one machine fits.</p>
+
+  <div class="goal">
+    <h3>By the end you can…</h3>
+    Say what installing Karpenter adds to a cluster and when to use each resource, set up a first cluster, read and write a <code>karpenter.sh/v1</code> NodePool and an EC2NodeClass, explain how NodePool and Pod constraints combine, choose between taints and startup taints, use limits and weights deliberately, and predict which NodePool a Pod will land on.
+  </div>
+
+  <h2>What installing Karpenter gives you</h2>
+  <p>Before writing any YAML, it helps to know what is in the cluster once Karpenter is installed. On AWS, the Helm chart and the getting-started CloudFormation template create three groups of things:</p>
+  <table>
+    <tr><th>Where</th><th>What</th><th>Purpose</th></tr>
+    <tr><td>Cluster (Helm chart)</td><td>The <code>karpenter</code> Deployment (2 replicas by default), its ServiceAccount, RBAC, a PodDisruptionBudget and a metrics Service</td><td>The controller. One replica is the leader and acts; the other waits to take over.</td></tr>
+    <tr><td>Cluster (CRDs)</td><td><code>nodepools.karpenter.sh</code>, <code>nodeclaims.karpenter.sh</code>, <code>ec2nodeclasses.karpenter.k8s.aws</code>, <code>nodeoverlays.karpenter.sh</code>, <code>capacitybuffers.autoscaling.x-k8s.io</code></td><td>The resource types you use to configure Karpenter and read its state</td></tr>
+    <tr><td>AWS account</td><td>A controller IAM role (IRSA), a node IAM role, an SQS interruption queue and EventBridge rules</td><td>Permission to launch instances, an identity for nodes, and the event feed for spot interruptions and maintenance</td></tr>
+  </table>
+  <pre><code>$ kubectl get crds | grep -E 'karpenter|capacitybuffers'
+capacitybuffers.autoscaling.x-k8s.io    2026-12-02T09:14:03Z
+ec2nodeclasses.karpenter.k8s.aws        2026-12-02T09:14:03Z
+nodeclaims.karpenter.sh                 2026-12-02T09:14:03Z
+nodeoverlays.karpenter.sh               2026-12-02T09:14:03Z
+nodepools.karpenter.sh                  2026-12-02T09:14:03Z
+
+$ kubectl get nodepools
+NAME      NODECLASS   NODES   READY   AGE
+default   default     3       True    2d
+
+$ kubectl get ec2nodeclasses
+NAME      READY   AGE
+default   True    2d
+
+$ kubectl get nodeclaims
+NAME            TYPE          CAPACITY    ZONE         NODE                         READY   AGE
+default-sfpsl   c6g.2xlarge   spot        us-west-2b   ip-10-0-87-12.us-west-2...   True    4m
+default-x9wxq   m7i.xlarge    on-demand   us-west-2a   ip-10-0-34-90.us-west-2...   True    2d</code></pre>
+  <p>Installing the chart creates the CRDs but not a single NodePool. Karpenter <q>won't do anything if there is not at least one NodePool configured</q>, so until you apply one, Pending Pods stay Pending.</p>
+
+  <h2>When to use what</h2>
+  <table>
+    <tr><th>Resource</th><th>Who writes it</th><th>Use it when</th></tr>
+    <tr><td><strong>NodePool</strong></td><td>You (platform team)</td><td>Always; you need at least one. Add another only when a group of workloads needs a different contract: different capacity type, hardware, taints, disruption rules or limits. Most clusters need two to five.</td></tr>
+    <tr><td><strong>EC2NodeClass</strong> (or your provider's NodeClass)</td><td>You (platform team)</td><td>Always; every NodePool references one. Add another only when the <em>machine build</em> differs: a GPU image, different subnets or security groups, a different node role, bigger disks. Many NodePools can share one.</td></tr>
+    <tr><td><strong>NodeClaim</strong></td><td>Karpenter</td><td>Never write it. Read it to see what Karpenter bought, why, and how far the launch got. Delete one to replace that node gracefully.</td></tr>
+    <tr><td>NodePool with <code>spec.replicas</code> (static)</td><td>You</td><td>Alpha. You must hold a fixed number of nodes even when idle, such as nodes in a paid-for capacity reservation.</td></tr>
+    <tr><td><strong>NodeOverlay</strong></td><td>You</td><td>Alpha. Karpenter's idea of price or capacity is wrong for you: a Savings Plan discount, a licence cost, hugepages or a custom device.</td></tr>
+    <tr><td><strong>CapacityBuffer</strong></td><td>You</td><td>Alpha. You want spare room always ready so scale-up does not wait for a node to boot.</td></tr>
+    <tr><td>Pod annotation <code>karpenter.sh/do-not-disrupt</code></td><td>Application teams</td><td>A Pod must not be moved until it finishes. Prefer a duration such as <code>"2h"</code>.</td></tr>
+    <tr><td>PodDisruptionBudget</td><td>Application teams</td><td>Always, for anything with more than one replica, allowing at least one disruption.</td></tr>
+  </table>
+
+  <h2>Your first Karpenter cluster (AWS)</h2>
+  <p>The official getting-started guide builds a working cluster in under an hour, for about the cost of a coffee, and cleans up afterwards. The path, in order:</p>
+  <ol>
+    <li><strong>Install the tools</strong>: AWS CLI, <code>kubectl</code>, <code>eksctl</code> and <code>helm</code>. Check <code>aws sts get-caller-identity</code> works.</li>
+    <li><strong>Set the versions</strong>: <code>KARPENTER_NAMESPACE=kube-system</code>, a <code>KARPENTER_VERSION</code> and a <code>K8S_VERSION</code> that the compatibility matrix says work together, plus your cluster name and region.</li>
+    <li><strong>Create the AWS pieces</strong> with the guide's CloudFormation template: the node role, the controller policy, and the SQS interruption queue with its EventBridge rules.</li>
+    <li><strong>Create the cluster</strong> with <code>eksctl</code>. It sets up IRSA for the controller, lets the node role join the cluster, and creates a small managed node group (or Fargate profile) for <code>kube-system</code> so Karpenter never runs on nodes it manages.</li>
+    <li><strong>Install Karpenter</strong> with Helm:
+<pre><code>helm upgrade --install karpenter oci://public.ecr.aws/karpenter/karpenter \
+  --version "${KARPENTER_VERSION}" --namespace "${KARPENTER_NAMESPACE}" --create-namespace \
+  --set "settings.clusterName=${CLUSTER_NAME}" \
+  --set "settings.interruptionQueue=${CLUSTER_NAME}" \
+  --set controller.resources.requests.cpu=1 \
+  --set controller.resources.requests.memory=1Gi \
+  --set controller.resources.limits.cpu=1 \
+  --set controller.resources.limits.memory=1Gi \
+  --wait</code></pre></li>
+    <li><strong>Apply a first NodePool and EC2NodeClass.</strong> The guide's starter is deliberately simple: on-demand only, <code>c</code>/<code>m</code>/<code>r</code> families, <code>amd64</code>, a CPU limit of 1000, an <code>al2023</code> alias, and subnets and security groups found by the <code>karpenter.sh/discovery</code> tag.</li>
+    <li><strong>Watch it work.</strong> Deploy a pause-container Deployment with <code>cpu: 1</code> requests, scale it to 5 replicas, and follow <code>kubectl get nodeclaims -w</code> and the controller logs. A node appears in about a minute.</li>
+    <li><strong>Watch it remove capacity.</strong> Scale the Deployment to 0. After <code>consolidateAfter</code> (1 minute in the starter), the node is drained and removed.</li>
+    <li><strong>Clean up</strong> with the guide's teardown steps, so nothing keeps costing money.</li>
+  </ol>
+  <p>The starter config is for learning. Before production, work through the rest of this course and change at least these: allow spot alongside on-demand with broad instance types (lesson 3); pin the AMI version (lesson 6); add <code>terminationGracePeriod</code>, budgets and a sensible <code>consolidateAfter</code> (lessons 4 and 5); write limits as strings; and add a second NodePool only when something truly needs a different contract (lesson 8). On Azure, you do not install anything: you turn on node auto-provisioning on the cluster and write NodePools and AKSNodeClasses, shown at the end of this lesson.</p>
+
+  <h2>Two objects, two owners</h2>
+  <table>
+    <tr><th>Object</th><th>API</th><th>Answers</th><th>Portable?</th></tr>
+    <tr><td><strong>NodePool</strong></td><td><code>karpenter.sh/v1</code></td><td>Which machines are allowed, what labels and taints they carry, how they may be disrupted, how big the pool may grow.</td><td>Yes, the same on every provider</td></tr>
+    <tr><td><strong>NodeClass</strong></td><td>Provider's own, for AWS <code>karpenter.k8s.aws/v1</code> <code>EC2NodeClass</code></td><td>How to build one machine: image, subnets, security groups, IAM role, disks, kubelet settings, instance metadata.</td><td>No</td></tr>
+  </table>
+  <p>Many NodePools can point at one NodeClass. A common split is that the platform team owns the NodeClasses (they encode network, security and image decisions) and NodePools are where workload shape is expressed. Since v1, kubelet settings live on the EC2NodeClass, not the NodePool, so that other providers are not forced to support them.</p>
+
+  <h2>A production NodePool, annotated</h2>
+  <pre><code>apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: general
+spec:
+  template:
+    metadata:
+      labels:
+        platform.example.com/pool: general      # copied onto every node
+    spec:
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: default
+      requirements:                           # the lines Karpenter must stay inside
+      - key: kubernetes.io/arch
+        operator: In
+        values: ["amd64", "arm64"]
+      - key: karpenter.sh/capacity-type
+        operator: In
+        values: ["spot", "on-demand"]
+      - key: karpenter.k8s.aws/instance-category    # AWS-only label
+        operator: In
+        values: ["c", "m", "r"]
+      - key: karpenter.k8s.aws/instance-generation  # AWS-only label
+        operator: Gt
+        values: ["5"]
+      expireAfter: 720h                       # maximum node lifetime (the default)
+      terminationGracePeriod: 24h             # maximum time a drain may take
+  disruption:
+    consolidationPolicy: WhenEmptyOrUnderutilized
+    consolidateAfter: 1m
+    budgets:
+    - nodes: "10%"
+  limits:
+    cpu: "2000"                               # a string avoids GitOps drift
+    memory: 8000Gi</code></pre>
+  <p>Notice what is <em>not</em> there: no instance type list, no zone list, no node count. The NodePool allows several hundred instance types across every zone the NodeClass's subnets cover, and both capacity types. Karpenter picks from that set per batch.</p>
+
+  <h2>Layered constraints</h2>
+  <p>The NodePool is the outer fence. Each Pod can narrow it further with a <code>nodeSelector</code>, node affinity, topology spread or tolerations. Karpenter takes the intersection. The docs put it plainly: <q>a pod's requirements must be within the NodePool's requirements. If a requirement is not defined for a well known label, any value available to the cloud provider may be chosen.</q></p>
+  <table>
+    <tr><th>NodePool allows</th><th>Pod asks for</th><th>Result</th></tr>
+    <tr><td>arch in amd64, arm64</td><td>nothing</td><td>Either. Karpenter picks what is cheapest for the batch.</td></tr>
+    <tr><td>arch in amd64, arm64</td><td><code>nodeSelector: kubernetes.io/arch: arm64</code></td><td>arm64 only</td></tr>
+    <tr><td>capacity-type in on-demand</td><td>requires spot</td><td>No overlap. This NodePool is skipped; if no other fits, the Pod stays Pending.</td></tr>
+    <tr><td>zone not set</td><td>volume already exists in us-east-1b</td><td>us-east-1b only (see lesson 7)</td></tr>
+  </table>
+  <p>Operators are the usual Kubernetes set, <code>In</code>, <code>NotIn</code>, <code>Exists</code>, <code>DoesNotExist</code>, <code>Gt</code>, <code>Lt</code>, plus <code>Gte</code> and <code>Lte</code>. There is a hard limit of 100 requirements per NodePool, and template labels count toward it.</p>
+
+  <div class="callout">
+    <h3>Teacher's note</h3>
+    <p>Picture two transparent sheets with shapes drawn on them. The NodePool is one sheet, the Pod is the other. Lay them on top of each other: the region where both are shaded is where the node may come from. If nothing overlaps, there is nothing to buy, and no amount of waiting will help.</p>
+  </div>
+
+  <h2>Flexibility, and how to enforce it: minValues</h2>
+  <p>A NodePool with flexible requirements can still end up with a narrow choice once a Pod's own constraints are applied. <code>minValues</code> tells Karpenter how much variety it must keep. For example, "at least 2 instance categories and 10 distinct instance types", so that a spot request always has alternatives:</p>
+  <pre><code>      - key: karpenter.k8s.aws/instance-family
+        operator: Exists
+        minValues: 5
+      - key: node.kubernetes.io/instance-type
+        operator: Exists
+        minValues: 10</code></pre>
+  <p>What happens when the minimum cannot be met is set by the controller's <code>--min-values-policy</code>: <code>Strict</code> fails that NodePool for the Pod (falling back to another NodePool, or leaving it Pending), while <code>BestEffort</code> relaxes the minimum until it can be met. The upstream example marks <code>minValues</code> as alpha, so check its status for your version.</p>
+
+  <h2>Taints versus startup taints</h2>
+  <ul>
+    <li><strong><code>taints</code></strong> are permanent. Only Pods that tolerate them may use the NodePool. This is how you fence off expensive hardware: a GPU NodePool with an <code>nvidia.com/gpu</code> taint, so ordinary Pods never cause a GPU machine to be bought.</li>
+    <li><strong><code>startupTaints</code></strong> are temporary. Karpenter puts them on the node at creation and expects something else (a CNI agent, a security agent) to remove them once the node is ready. Pods do not need to tolerate them.</li>
+  </ul>
+  <p>Getting this wrong causes one of the strangest bugs in the course. If an agent adds its own taint at boot and Karpenter does not know about it, Karpenter sees the new node as unable to take the Pod and buys another one, and another. The docs warn that missing <code>startupTaints</code> <q>can result in Karpenter continually provisioning new nodes.</q> Cilium's <code>node.cilium.io/agent-not-ready</code> is the standard example.</p>
+
+  <h2>Limits: the guard rail</h2>
+  <p><code>spec.limits</code> caps the total CPU, memory, GPUs or nodes a NodePool may own. Without it, the only ceiling is your cloud quota. Two details:</p>
+  <ul>
+    <li>Limits are checked in parallel with launches, so they are <q>eventually consistent, which can result in overrun during rapid scale outs.</q> Treat them as a fuse, not a precise budget.</li>
+    <li>Write CPU as a string (<code>"2000"</code>). The API server stores it as a string, so an integer in Git shows up as a permanent diff in Argo CD or Flux.</li>
+  </ul>
+
+  <h2>Several NodePools: weight and exclusivity</h2>
+  <p>The docs recommend NodePools that are mutually exclusive, so that no Pod matches more than one. When several do match, Karpenter prefers the highest <code>weight</code>. Weight is how you express "use this first":</p>
+  <ul>
+    <li>A small NodePool restricted to instance types covered by your Savings Plan or reserved instances, with a high weight and a CPU limit equal to the commitment. Overflow goes to the general NodePool.</li>
+    <li>A default arm64 NodePool with a higher weight than amd64, so multi-arch images run on cheaper Graviton capacity by default.</li>
+  </ul>
+  <p>Weight is a preference, not a guarantee. If one Pod in a batch cannot use the high-weight NodePool, Karpenter may create a node from a lower one and let other Pods from the same batch land there too.</p>
+
+  <h2>Lab: which NodePool does this Pod use?</h2>
+  <div class="widget">
+    <h3>Three NodePools, one Pod</h3>
+    <table>
+      <tr><th>NodePool</th><th>Weight</th><th>Allows</th><th>Taint</th></tr>
+      <tr><td>savings-plan</td><td>50</td><td>amd64, on-demand, m7i only, limit 64 vCPU</td><td>none</td></tr>
+      <tr><td>general</td><td>10</td><td>amd64 + arm64, spot + on-demand, c/m/r</td><td>none</td></tr>
+      <tr><td>gpu</td><td>0</td><td>g6 / p5 families, on-demand</td><td><code>nvidia.com/gpu:NoSchedule</code></td></tr>
+    </table>
+    <div class="row">
+      <label><input type="checkbox" id="pArm"> nodeSelector arch=arm64</label>
+      <label><input type="checkbox" id="pSpot"> requires spot</label>
+      <label><input type="checkbox" id="pGpu"> requests nvidia.com/gpu: 1</label>
+      <label><input type="checkbox" id="pTol"> tolerates the GPU taint</label>
+      <label><input type="checkbox" id="pFull"> savings-plan is at its limit</label>
+    </div>
+    <p id="poolOut" aria-live="polite"></p>
+  </div>
+
+  <h2>The EC2NodeClass (AWS)</h2>
+  <pre><code>apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: default
+spec:
+  role: KarpenterNodeRole-prod-eu1          # node IAM role
+  amiSelectorTerms:
+  - alias: al2023@v20261115                 # pinned; @latest only outside prod
+  subnetSelectorTerms:
+  - tags: {karpenter.sh/discovery: prod-eu1}
+  securityGroupSelectorTerms:
+  - tags: {karpenter.sh/discovery: prod-eu1}
+  metadataOptions:
+    httpTokens: required                    # IMDSv2 only
+    httpPutResponseHopLimit: 1              # containers cannot reach node credentials
+  blockDeviceMappings:
+  - deviceName: /dev/xvda
+    ebs: {volumeSize: 100Gi, volumeType: gp3, encrypted: true}
+  kubelet:
+    maxPods: 110
+    systemReserved: {cpu: 100m, memory: 200Mi}
+  tags:
+    cost-center: platform</code></pre>
+  <p>Selector terms are how Karpenter discovers infrastructure: the terms in a list are ORed, the conditions inside one term are ANDed. Tagging subnets and security groups with a discovery tag means a new subnet is picked up without editing YAML. The AMI <code>alias</code> picks an EKS-optimised image family (<code>al2023</code>, <code>bottlerocket</code>, and others) at a pinned version or at <code>latest</code>. Lesson 6 explains why production pins.</p>
+  <p>Changing <code>amiSelectorTerms</code>, <code>subnetSelectorTerms</code> or <code>securityGroupSelectorTerms</code>, or the NodePool's <code>requirements</code>, makes existing nodes <strong>drift</strong>, and Karpenter will replace them. A change that looks like a one-line edit can roll every node in the cluster. Lesson 5 covers how to control that.</p>
+
+  <div class="callout">
+    <h3>Engineer's note</h3>
+    <p>Check the status before you blame scheduling. A NodePool whose NodeClass is not ready is not considered at all. <code>kubectl get nodepools</code> shows a <code>READY</code> column, and <code>kubectl describe nodepool</code> shows the conditions <code>NodeClassReady</code>, <code>ValidationSucceeded</code> and <code>NodeRegistrationHealthy</code>. The last one is informational: it goes false when nodes launched from this pool keep failing to register, which usually means a bad AMI, security group or role.</p>
+  </div>
+
+  <h2>Static NodePools</h2>
+  <p>Since v1.8 there is an alpha feature (the <code>StaticCapacity</code> feature gate) that lets a NodePool keep a fixed number of nodes regardless of demand: set <code>spec.replicas</code> and scale it with <code>kubectl scale nodepool</code>. Static NodePools are not consolidated, may only limit <code>nodes</code>, and cannot set a weight. They suit capacity you must hold even when idle, such as warm GPU nodes or nodes in a capacity reservation.</p>
+
+  <h2>The NodeClaim Karpenter writes back</h2>
+  <p>You never write a NodeClaim, but reading one tells you exactly what Karpenter decided. This is a trimmed <code>kubectl get nodeclaim -o yaml</code>, annotated:</p>
+  <pre><code>apiVersion: karpenter.sh/v1
+kind: NodeClaim
+metadata:
+  name: default-x9wxq                         # NodePool name + random suffix
+  labels:                                     # what Karpenter chose; copied onto the Node
+    karpenter.sh/nodepool: default
+    karpenter.sh/capacity-type: spot
+    node.kubernetes.io/instance-type: c5a.2xlarge
+    topology.kubernetes.io/zone: us-west-2c
+  annotations:
+    karpenter.sh/nodepool-hash: "377058807571762610"       # compared with the NodePool to detect drift
+    karpenter.k8s.aws/ec2nodeclass-hash: "5763643673275251833"
+  finalizers:
+  - karpenter.sh/termination                  # deletion waits for a graceful drain
+  ownerReferences:
+  - kind: NodePool                            # deleting the NodePool deletes its NodeClaims
+    name: default
+spec:                                         # immutable once created
+  nodeClassRef: {group: karpenter.k8s.aws, kind: EC2NodeClass, name: default}
+  expireAfter: 720h0m0s
+  requirements:                               # NodePool requirements, narrowed by the Pods in the batch
+  - key: karpenter.sh/capacity-type
+    operator: In
+    values: [spot]
+  - key: node.kubernetes.io/instance-type
+    operator: In
+    values: [c5.2xlarge, c5a.2xlarge, c5ad.2xlarge, c6i.2xlarge]  # the options sent to the cloud
+  resources:
+    requests: {cpu: 5150m, pods: "8"}         # what the batch needed, overhead included
+status:
+  providerID: aws:///us-west-2c/i-0123456789abcdef0
+  imageID: ami-0ccbbed159cce4e37
+  nodeName: ip-10-0-87-12.us-west-2.compute.internal
+  allocatable: {cpu: 7910m, memory: 14162Mi, pods: "58"}
+  conditions:                                 # how far the launch got (lesson 1)
+  - {type: Launched, status: "True"}
+  - {type: Registered, status: "True"}
+  - {type: Initialized, status: "True"}
+  - {type: Ready, status: "True"}</code></pre>
+
+  <h2>The same idea on Azure and on EKS Auto Mode</h2>
+  <p>The NodePool is the same <code>karpenter.sh/v1</code> object everywhere. Only the NodeClass changes.</p>
+  <h3>AKS node auto-provisioning: AKSNodeClass</h3>
+  <p>Turn it on for a cluster with <code>az aks update --name $CLUSTER_NAME --resource-group $RESOURCE_GROUP --node-provisioning-mode Auto</code> (Azure CLI 2.76.0 or later), or pass <code>--node-provisioning-mode Auto</code> to <code>az aks create</code>. Azure runs the controller for you.</p>
+  <pre><code>apiVersion: karpenter.azure.com/v1beta1
+kind: AKSNodeClass
+metadata:
+  name: general
+spec:
+  imageFamily: AzureLinux          # or Ubuntu (the default), AzureContainerLinux
+  osDiskSizeGB: 128                # default 128, minimum 30
+  maxPods: 110
+  vnetSubnetID: /subscriptions/&lt;sub&gt;/resourceGroups/&lt;rg&gt;/providers/Microsoft.Network/virtualNetworks/&lt;vnet&gt;/subnets/&lt;subnet&gt;
+  tags:
+    cost-center: platform          # tag changes do not replace nodes
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: general
+spec:
+  template:
+    spec:
+      nodeClassRef:
+        group: karpenter.azure.com
+        kind: AKSNodeClass
+        name: general
+      requirements:
+      - key: karpenter.sh/capacity-type
+        operator: In
+        values: ["spot", "on-demand"]
+  limits:
+    cpu: "500"</code></pre>
+  <p>Changing most AKSNodeClass fields replaces existing nodes through drift, just like an EC2NodeClass; <code>tags</code> is the exception.</p>
+
+  <h3>EKS Auto Mode: NodeClass</h3>
+  <p>Auto Mode ships built-in <code>system</code> and <code>general-purpose</code> NodePools and a built-in NodeClass named <code>default</code>. Write your own NodeClass only when you need different subnets, security groups or storage, and do not name it <code>default</code>. AWS's docs note that a custom NodeClass's node role needs an EKS access entry of type <code>EC2</code> with the <code>AmazonEKSAutoNodePolicy</code>.</p>
+  <pre><code>apiVersion: eks.amazonaws.com/v1
+kind: NodeClass
+metadata:
+  name: private-compute
+spec:
+  subnetSelectorTerms:
+  - tags:
+      Name: private-subnet
+  securityGroupSelectorTerms:
+  - tags:
+      Name: eks-cluster-sg
+  ephemeralStorage:
+    size: "160Gi"
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: private
+spec:
+  template:
+    spec:
+      nodeClassRef:
+        group: eks.amazonaws.com
+        kind: NodeClass
+        name: private-compute
+      requirements:
+      - key: karpenter.sh/capacity-type
+        operator: In
+        values: ["on-demand"]
+  limits:
+    cpu: "500"</code></pre>
+  <p>Auto Mode uses its own label prefix (<code>eks.amazonaws.com/</code>) for instance properties, so requirements copied from a self-managed EC2NodeClass setup may need renaming. Lesson 8 covers when managed Karpenter is the better choice.</p>
+
+  <div class="hand">
+    <h3>✍️ Do it by hand</h3>
+    <ol>
+      <li>A NodePool allows only <code>m5.large</code>. Name two things that get worse compared with allowing <code>c</code>, <code>m</code> and <code>r</code> families of generation 6 and above.</li>
+      <li>A team adds a security agent DaemonSet that taints new nodes <code>agent.example.com/not-ready</code> until it starts. Pending Pods now cause a stream of new nodes that are soon removed. Why, and what is the fix?</li>
+      <li>Your GitOps tool always shows the NodePool as OutOfSync on <code>limits.cpu</code>. Why?</li>
+      <li>You change the EC2NodeClass security group selector in production on a Friday afternoon. What happens next?</li>
+    </ol>
+    <details><summary>Show answer</summary>
+      <p>1) Bin-packing: every batch is cut into <code>m5.large</code> pieces, so large Pods may not fit at all and small ones waste the rest. Availability: one instance type in each zone is easy to run out of, especially on spot, so you get insufficient capacity errors. Cost usually rises too, because newer generations give more for the money.</p>
+      <p>2) Karpenter does not know the taint is temporary. When it appears, Karpenter sees a node that cannot take the Pending Pod and buys another. When the agent clears the taint, the Pod lands on the first node and the extra one is consolidated away. Add the taint to <code>startupTaints</code>.</p>
+      <p>3) An integer CPU limit is coerced to a string by the API server. Write it as a string in Git.</p>
+      <p>4) Every node from every NodePool using that NodeClass is now drifted and will be replaced, at the pace the disruption budgets allow. Default budgets allow 10% of each NodePool at a time. Plan such changes like an AMI rollout.</p>
+    </details>
+  </div>
+
+  <h2>Where this goes next</h2>
+  <p>The NodePool says which machines are allowed. Lesson 3 is how Karpenter chooses one from the hundreds that are, and what happens when the cloud says no.</p>
+
+  <h2 id="references">Sources</h2>
+  <ul>
+    <li><a href="https://karpenter.sh/docs/concepts/nodepools/">NodePools</a>: requirements, operators, minValues, limits, weights, replicas and status conditions</li>
+    <li><a href="https://karpenter.sh/docs/concepts/nodeclasses/">NodeClasses (EC2NodeClass)</a>: selector terms, AMI aliases, kubelet and metadata options</li>
+    <li><a href="https://karpenter.sh/docs/concepts/scheduling/">Scheduling</a>: weighted NodePools and fallback</li>
+    <li><a href="https://karpenter.sh/docs/faq/">FAQ</a>: extra nodes caused by unknown startup taints</li>
+    <li><a href="https://karpenter.sh/docs/reference/settings/">Settings</a>: feature gates including StaticCapacity</li>
+    <li><a href="https://karpenter.sh/docs/getting-started/getting-started-with-karpenter/">Getting started with Karpenter</a>: the first-cluster path and Helm install</li>
+    <li><a href="https://karpenter.sh/docs/concepts/nodeclaims/">NodeClaims</a>: the annotated example</li>
+    <li><a href="https://learn.microsoft.com/azure/aks/node-auto-provisioning-aksnodeclass">Microsoft: AKSNodeClass</a> and <a href="https://learn.microsoft.com/azure/aks/use-node-auto-provisioning">enabling node auto-provisioning</a></li>
+    <li><a href="https://docs.aws.amazon.com/eks/latest/userguide/create-node-class.html">AWS: create an EKS Auto Mode NodeClass</a></li>
+  </ul>
+
+  <section id="quiz"></section>
+</main>
+<script type="application/json" id="quiz-data">
+[
+ {"q":"A NodePool does not mention topology.kubernetes.io/zone. Which zones can Karpenter use?","options":["None until a zone is listed","Any zone the cloud provider and the NodeClass's subnets offer","Only the zone of the Karpenter controller","Only us-east-1a"],"answer":1,"why":"An undefined requirement for a well-known label means any value available to the provider. Pod constraints can still narrow it."},
+ {"q":"Where do kubelet settings such as maxPods live in the v1 API on AWS?","options":["NodePool.spec.template.spec.kubelet","EC2NodeClass.spec.kubelet","A ConfigMap in kube-system","They cannot be set"],"answer":1,"why":"v1 moved kubelet settings to the provider's NodeClass so other providers are not forced to support them."},
+ {"q":"An agent taints new nodes until it is ready, and Karpenter keeps launching extra nodes. What fixes it?","options":["Add the taint to the NodePool's startupTaints","Add a toleration to the agent","Raise the NodePool weight","Lower the batch idle duration"],"answer":0,"why":"startupTaints tell Karpenter the taint is expected and temporary, so it does not treat the new node as unusable."},
+ {"q":"Two NodePools both match a Pod. Which does Karpenter prefer?","options":["The one created first","The one with the higher weight","The one with fewer nodes","It picks randomly"],"answer":1,"why":"Weight orders NodePools. It is a preference: batching can still put a Pod on a lower-weight pool."},
+ {"q":"Why write limits.cpu as a string in Git?","options":["Integers are rejected","The API server coerces it to a string, so an integer causes a permanent GitOps diff","Strings are faster to parse","It enables minValues"],"answer":1,"why":"The docs recommend strings to avoid GitOps skew between what is stored and what is in Git."}
+]
+</script>
+<script src="lessons.js"></script>
+<script src="../../course.js"></script>
+<script>
+(function(){
+  const $=id=>document.getElementById(id);
+  function decide(){
+    const arm=$("pArm").checked, spot=$("pSpot").checked, gpu=$("pGpu").checked, tol=$("pTol").checked, full=$("pFull").checked;
+    const why=[];
+    // walk NodePools in weight order, the way Karpenter prefers them
+    const pools=[
+      {name:"savings-plan", fits(){
+        if(arm) return "it is amd64 only";
+        if(spot) return "it is on-demand only";
+        if(gpu) return "m7i has no GPU";
+        if(full) return "its CPU limit is reached";
+        return null; }},
+      {name:"general", fits(){
+        if(gpu) return "no c, m or r instance has a GPU";
+        return null; }},
+      {name:"gpu", fits(){
+        if(!tol) return "the Pod does not tolerate nvidia.com/gpu";
+        if(spot) return "it is on-demand only";
+        if(arm) return "it allows no arm64 GPU types";
+        return null; }},
+    ];
+    for(const p of pools){
+      const r=p.fits();
+      if(r===null){
+        why.push(`<strong class="ok">${p.name}</strong>: chosen.`);
+        $("poolOut").innerHTML=why.join("<br>");
+        return;
+      }
+      why.push(`${p.name}: skipped, ${r}.`);
+    }
+    why.push(`<strong class="err">Pending.</strong> No NodePool can satisfy this Pod, so no node will ever be bought for it.`);
+    $("poolOut").innerHTML=why.join("<br>");
+  }
+  document.querySelectorAll(".widget input").forEach(i=>i.addEventListener("change",decide));
+  decide();
+})();
+</script>
+</body>
+</html>
