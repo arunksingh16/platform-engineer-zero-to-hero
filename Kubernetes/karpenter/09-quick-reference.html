@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>9. Quick reference · Karpenter in production</title>
+<meta name="description" content="The Karpenter course on one page: the mental model, the hello-api story, a hands-on lab sequence, a troubleshooting checklist by symptom, which lever to pull, a glossary and the official references.">
+<link rel="stylesheet" href="../../style.css">
+</head>
+<body data-lesson="9">
+<main>
+  <span class="tag">Lesson 9</span>
+  <h1>Quick reference: labs, checklist and glossary</h1>
+  <p class="lead">The whole course on one page, for the day you are back at a cluster and need the answer quickly. Read it once now to check nothing is a surprise, then keep it open during your first real rollout.</p>
+
+  <div class="goal">
+    <h3>By the end you can…</h3>
+    Retell the course as one story, run the hands-on labs on a throwaway cluster in a sensible order, go from a symptom to the right command, choose the right lever for a goal, and find the official page for anything you need to check.
+  </div>
+
+  <h2>The mental model, one more time</h2>
+  <ol>
+    <li>Pods carry <strong>requests</strong> and <strong>constraints</strong>. That is all Karpenter knows about them.</li>
+    <li><strong>kube-scheduler</strong> places Pods on existing nodes. When it cannot, it marks them <code>Unschedulable</code>.</li>
+    <li><strong>Karpenter</strong> batches those Pods, simulates what would fit, and creates a <strong>NodeClaim</strong> inside the lines of a <strong>NodePool</strong>, built the way the <strong>EC2NodeClass</strong> says.</li>
+    <li>The cloud launches an instance; it <strong>registers</strong> and <strong>initialises</strong>; kube-scheduler places the Pods.</li>
+    <li>Later, Karpenter <strong>disrupts</strong> nodes: gracefully (consolidation, drift) within budgets, or forcefully (expiry, interruption, manual delete). Every drain respects PodDisruptionBudgets, up to <code>terminationGracePeriod</code>.</li>
+  </ol>
+
+  <h2>The <code>hello-api</code> story</h2>
+  <table>
+    <tr><th>Lesson</th><th>What happened to <code>hello-api</code></th><th>The idea</th></tr>
+    <tr><td><a href="01-the-provisioning-loop.html">1</a></td><td>Deployed with 2 replicas, then scaled to 20</td><td>Pending Pods become NodeClaims become nodes, in batches</td></tr>
+    <tr><td><a href="02-nodepools-and-nodeclasses.html">2</a></td><td>Got its first NodePool; asked for arm64; a second team got its own pool</td><td>A NodePool allows; a Pod can only narrow</td></tr>
+    <tr><td><a href="03-instance-selection-and-spot.html">3</a></td><td>Moved to spot</td><td>Offerings, preference order, flexibility beats precision</td></tr>
+    <tr><td><a href="04-consolidation.html">4</a></td><td>Scaled back to 4; a bad PDB froze its nodes</td><td>Delete or replace, after the dust settles, never through a zero PDB</td></tr>
+    <tr><td><a href="05-disruption-and-budgets.html">5</a></td><td>A new AMI rolled across its nodes; a node expired</td><td>Graceful versus forceful, budgets versus PDBs</td></tr>
+    <tr><td><a href="06-day-two-operations.html">6</a></td><td>Ran in test and production; an image was promoted</td><td>Config changes are releases: soak, promote, pace, watch</td></tr>
+    <tr><td><a href="07-production-pitfalls.html">7</a></td><td>Had a bad week: a limit, a security group, a spread</td><td>Place the failure on the path before guessing</td></tr>
+    <tr><td><a href="08-platform-design.html">8</a></td><td>Shared the cluster with payments, batch and GPU teams</td><td>Few pools, each a promise with a reason</td></tr>
+  </table>
+
+  <h2>A hands-on lab sequence</h2>
+  <p>Run these on a throwaway cluster built with Karpenter's getting-started guide, in this order. Each lab is small and builds on the one before. Delete the cluster at the end so nothing keeps costing money.</p>
+  <ul>
+    <li><strong>Lab 1:</strong> Build the cluster and apply the starter NodePool and EC2NodeClass. Confirm both show <code>READY True</code>. <span class="muted">(Lesson 2)</span></li>
+    <li><strong>Lab 2:</strong> Deploy <code>hello-api</code> with 2 replicas. Time how long the NodeClaim takes to go from created to <code>Initialized</code>. <span class="muted">(Lesson 1)</span></li>
+    <li><strong>Lab 3:</strong> Scale to 20. Count the NodeClaims and read the six controller log messages in order. <span class="muted">(Lesson 1)</span></li>
+    <li><strong>Lab 4:</strong> Add an arm64 <code>nodeSelector</code> while the pool allows only amd64. Watch nothing happen, then fix the NodePool. <span class="muted">(Lesson 2)</span></li>
+    <li><strong>Lab 5:</strong> Allow spot, scale up, and check the <code>CAPACITY</code> column. <span class="muted">(Lesson 3)</span></li>
+    <li><strong>Lab 6:</strong> Scale to 4 and watch consolidation. Add a PDB with <code>maxUnavailable: 0</code>, repeat, and find the <code>Unconsolidatable</code> event. Fix it. <span class="muted">(Lesson 4)</span></li>
+    <li><strong>Lab 7:</strong> Add a <code>Drifted</code> budget of 1. Change the AMI alias to a different pinned version and watch nodes replaced one at a time. Pause it with <code>"0"</code>. <span class="muted">(Lessons 5 and 6)</span></li>
+    <li><strong>Lab 8:</strong> Install the getting-started guide's Prometheus and Grafana. Find <code>karpenter_scheduler_unschedulable_pods_count</code> rising during a scale-up. <span class="muted">(Lesson 6)</span></li>
+    <li><strong>Lab 9:</strong> Set <code>limits.cpu: "4"</code>, scale to 20, and see which Pods stay Pending and why. Restore the limit. <span class="muted">(Lesson 7)</span></li>
+    <li><strong>Lab 10:</strong> Add a tainted <code>steady</code> pool and move one Deployment onto it with a toleration and a label. <span class="muted">(Lessons 2 and 8)</span></li>
+  </ul>
+
+  <h2>Troubleshooting checklist</h2>
+  <table>
+    <tr><th>Symptom</th><th>Check first</th><th>Lesson</th></tr>
+    <tr><td>Pods Pending, no NodeClaim</td><td>Does any NodePool allow the Pod (labels, taints, arch, zone)? NodePool and NodeClass Ready? Limit reached?</td><td>1, 2, 7</td></tr>
+    <tr><td>NodeClaim not <code>Launched</code></td><td>Controller log: insufficient capacity, quota, IAM permissions</td><td>1, 3</td></tr>
+    <tr><td><code>Launched</code> but never <code>Registered</code>, replaced every 15 minutes</td><td>Node role access entry, security groups, user data, AMI</td><td>1, 7</td></tr>
+    <tr><td><code>Registered</code> but not <code>Initialized</code></td><td>Startup taints not removed, CNI not ready, device plugin</td><td>1, 2</td></tr>
+    <tr><td>Pods stuck in <code>ContainerCreating</code></td><td>Pod IP limits (<code>maxPods</code>), subnet addresses</td><td>3, 7</td></tr>
+    <tr><td>Nodes overpacked, OOM kills</td><td>Containers without requests</td><td>1, 7</td></tr>
+    <tr><td>Always on-demand, never spot</td><td>Too few instance types; offerings cached unavailable</td><td>3</td></tr>
+    <tr><td>Half-empty node never removed</td><td><code>Unconsolidatable</code> events: PDB, <code>do-not-disrupt</code>, preferred spread, no cheaper option</td><td>4</td></tr>
+    <tr><td>Nodes churn every few minutes</td><td><code>consolidateAfter</code> too short; consider <code>Balanced</code></td><td>4, 7</td></tr>
+    <tr><td>Node draining for hours or days</td><td>A PDB allowing 0, a <code>do-not-disrupt</code> Pod, no <code>terminationGracePeriod</code></td><td>5, 7</td></tr>
+    <tr><td>Whole fleet being replaced, nobody deployed</td><td>Drift: <code>@latest</code> alias, NodeClass selector change, control-plane upgrade</td><td>5, 6</td></tr>
+    <tr><td>Node count and bill keep climbing</td><td>Runaway workload; missing <code>limits</code></td><td>2, 7</td></tr>
+    <tr><td>All provisioning stopped</td><td>Is the controller running, and off Karpenter-managed nodes?</td><td>6, 7</td></tr>
+    <tr><td>Pods on the wrong pool</td><td>Overlapping NodePools; weights; missing taints</td><td>2, 7</td></tr>
+    <tr><td>All replicas in one zone</td><td>Preferred spread or no <code>minDomains</code></td><td>7</td></tr>
+  </table>
+  <p>The five commands that narrow almost any of these down are in <a href="07-production-pitfalls.html">lesson 7, "The first ten minutes"</a>.</p>
+
+  <h2>Which lever do I pull?</h2>
+  <table>
+    <tr><th>I want to…</th><th>Use</th><th>Set by</th></tr>
+    <tr><td>Allow more kinds of machine</td><td>NodePool <code>requirements</code>, <code>minValues</code></td><td>Platform</td></tr>
+    <tr><td>Keep a workload on certain machines</td><td>Pod <code>nodeSelector</code> or affinity, plus a pool taint and toleration</td><td>App + platform</td></tr>
+    <tr><td>Cap the size or cost of a pool</td><td>NodePool <code>limits</code></td><td>Platform</td></tr>
+    <tr><td>Save money on idle capacity</td><td><code>consolidationPolicy</code>, <code>consolidateAfter</code></td><td>Platform</td></tr>
+    <tr><td>Roll images slowly, or pause a rollout</td><td>A <code>Drifted</code> budget; <code>nodes: "0"</code> to pause</td><td>Platform</td></tr>
+    <tr><td>Protect an app while nodes move</td><td>PodDisruptionBudget allowing at least one disruption</td><td>App</td></tr>
+    <tr><td>Let a job finish before its node goes</td><td><code>karpenter.sh/do-not-disrupt: "2h"</code> on the Pod</td><td>App</td></tr>
+    <tr><td>Make sure no node lives or drains forever</td><td><code>expireAfter</code> with <code>terminationGracePeriod</code></td><td>Platform</td></tr>
+    <tr><td>Scale up faster than a node boots</td><td>Overprovisioning Pods, or a CapacityBuffer (alpha)</td><td>Platform</td></tr>
+  </table>
+
+  <h2>Glossary</h2>
+  <table>
+    <tr><th>Term</th><th>Meaning</th></tr>
+    <tr><td>Allocatable</td><td>What a node can give Pods after the kubelet, OS, hypervisor and DaemonSets take their share.</td></tr>
+    <tr><td>Batch window</td><td>The short wait (1 s idle, 10 s maximum by default) that groups a burst of Pending Pods.</td></tr>
+    <tr><td>Capacity type</td><td><code>reserved</code>, <code>spot</code> or <code>on-demand</code>, preferred in that order.</td></tr>
+    <tr><td>Consolidation</td><td>Removing or replacing nodes so the same Pods run on less, or cheaper, capacity.</td></tr>
+    <tr><td>Disruption budget</td><td>A NodePool cap on how many nodes may be voluntarily disrupted at once.</td></tr>
+    <tr><td>Drift</td><td>A node no longer matches its NodePool or NodeClass. Replaced gracefully, within budgets.</td></tr>
+    <tr><td>EC2NodeClass</td><td>The AWS recipe for one machine: AMI, subnets, security groups, IAM role, disks, kubelet.</td></tr>
+    <tr><td><code>expireAfter</code></td><td>Maximum node lifetime. Expiry is forceful.</td></tr>
+    <tr><td>Graceful / forceful</td><td>Whether a disruption waits for a replacement and obeys budgets (graceful) or starts draining at once (forceful).</td></tr>
+    <tr><td>ICE</td><td>Insufficient capacity error. The offering is cached as unavailable for 3 minutes.</td></tr>
+    <tr><td>Interruption handling</td><td>Acting on spot reclaim warnings and maintenance events delivered through an SQS queue.</td></tr>
+    <tr><td>Limits</td><td>A ceiling on the total CPU, memory or nodes a NodePool may hold.</td></tr>
+    <tr><td>NodeClaim</td><td>Karpenter's record of one machine: <code>Launched</code>, <code>Registered</code>, <code>Initialized</code>, <code>Ready</code>.</td></tr>
+    <tr><td>NodePool</td><td>The rules for which machines Karpenter may buy and how they may be disrupted.</td></tr>
+    <tr><td>Offering</td><td>One instance type, in one zone, with one capacity type.</td></tr>
+    <tr><td>PodDisruptionBudget</td><td>A limit on how many of an app's Pods may be evicted at once.</td></tr>
+    <tr><td>Startup taint</td><td>A taint an agent removes after boot; Karpenter waits for it.</td></tr>
+    <tr><td><code>terminationGracePeriod</code></td><td>The longest a node may spend draining.</td></tr>
+    <tr><td>Unschedulable</td><td>The Pod condition kube-scheduler sets when no existing node fits. Karpenter's trigger.</td></tr>
+  </table>
+
+  <div class="callout">
+    <h3>Teacher's note</h3>
+    <p>If you remember one thing, make it the split of jobs. kube-scheduler places Pods. Karpenter buys and returns machines. NodePools say what may be bought and how it may be taken away. Your Pods' requests, PDBs and constraints are the only facts Karpenter has, so most problems are fixed by making those facts true.</p>
+  </div>
+
+  <h2 id="references">Official references</h2>
+  <ul>
+    <li><a href="https://karpenter.sh/docs/concepts/">Karpenter concepts</a></li>
+    <li><a href="https://karpenter.sh/docs/getting-started/getting-started-with-karpenter/">Getting started with Karpenter</a>: the cluster used by the lab sequence</li>
+    <li><a href="https://karpenter.sh/docs/concepts/nodepools/">NodePools</a> and <a href="https://karpenter.sh/docs/concepts/nodeclasses/">NodeClasses</a></li>
+    <li><a href="https://karpenter.sh/docs/concepts/nodeclaims/">NodeClaims</a>: the launch steps and their log messages</li>
+    <li><a href="https://karpenter.sh/docs/concepts/scheduling/">Scheduling</a></li>
+    <li><a href="https://karpenter.sh/docs/concepts/disruption/">Disruption</a>: consolidation, drift, expiry, interruption and budgets</li>
+    <li><a href="https://karpenter.sh/docs/tasks/managing-amis/">Managing AMIs</a></li>
+    <li><a href="https://karpenter.sh/docs/reference/metrics/">Metrics</a> and <a href="https://karpenter.sh/docs/reference/settings/">settings</a></li>
+    <li><a href="https://karpenter.sh/docs/upgrading/compatibility/">Compatibility</a> and the <a href="https://karpenter.sh/docs/upgrading/upgrade-guide/">upgrade guide</a></li>
+    <li><a href="https://karpenter.sh/docs/troubleshooting/">Troubleshooting</a> and the <a href="https://karpenter.sh/docs/faq/">FAQ</a></li>
+    <li><a href="https://kubernetes.io/docs/concepts/workloads/pods/disruptions/">Kubernetes: disruptions and PodDisruptionBudgets</a></li>
+    <li><a href="https://github.com/kubernetes-sigs/karpenter">kubernetes-sigs/karpenter</a>: the vendor-neutral core and its provider list</li>
+    <li><a href="https://docs.aws.amazon.com/eks/latest/userguide/auto-migrate-karpenter.html">AWS: migrating from Karpenter to EKS Auto Mode</a></li>
+    <li><a href="https://learn.microsoft.com/azure/aks/node-auto-provisioning">Azure: AKS node auto-provisioning</a></li>
+  </ul>
+
+  <p><strong>The one-sentence takeaway:</strong> kube-scheduler places Pods; when it cannot, Karpenter buys a machine shaped like the waiting Pods from inside the lines a NodePool draws, and later gives machines back through consolidation, drift and expiry at a pace set by budgets, PodDisruptionBudgets and <code>terminationGracePeriod</code>.</p>
+
+  <section id="quiz"></section>
+</main>
+<script type="application/json" id="quiz-data">
+[
+ {"q":"hello-api Pods are Pending and there is no new NodeClaim. Which is the most likely place to look first?","options":["The node IAM role","Whether any NodePool allows the Pods, and whether its limit is reached","The spot interruption queue","The PodDisruptionBudget"],"answer":1,"why":"No NodeClaim means Karpenter never got past choosing a machine: no NodePool matches the Pod, the pool is at its limit, or no instance type fits."},
+ {"q":"Which disruption methods are rate-limited by NodePool budgets?","options":["All of them","Consolidation and drift","Expiration and interruption","Only manual deletes"],"answer":1,"why":"Budgets cap voluntary, graceful disruption: emptiness, underutilisation and drift. Expiration, interruption and manual deletes ignore them."},
+ {"q":"You want an AMI rollout in production to replace one node at a time and be pausable. What do you set?","options":["expireAfter: 24h","A Drifted budget of \"1\", which you can set to \"0\" to pause","consolidateAfter: Never","A PDB with maxUnavailable: 0"],"answer":1,"why":"A budget with reasons: [Drifted] limits only image and config rollouts. Setting it to \"0\" stops new replacements."},
+ {"q":"An app team wants their nightly job not to be moved by consolidation while it runs. What should they use?","options":["A NodePool of their own","karpenter.sh/do-not-disrupt with a duration on the job's Pod","A PDB with maxUnavailable: 0 on every app","A larger instance type"],"answer":1,"why":"The annotation, ideally with a duration such as \"6h\", keeps the node out of voluntary disruption while the Pod runs, without freezing anything else."},
+ {"q":"Which one is Karpenter's job?","options":["Binding Pods to nodes","Choosing and buying machines for Pods that do not fit, and removing machines nobody needs","Building container images","Setting Pod requests"],"answer":1,"why":"kube-scheduler binds Pods. Karpenter only makes sure suitable nodes exist, and takes them away when they are no longer worth their price."}
+]
+</script>
+<script src="lessons.js"></script>
+<script src="../../course.js"></script>
+</body>
+</html>

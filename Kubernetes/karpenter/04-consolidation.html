@@ -18,6 +18,65 @@
     Describe the two consolidation actions and the three passes Karpenter runs, choose between the three consolidation policies, set <code>consolidateAfter</code> sensibly, explain why spot-to-spot replacement needs flexibility, and diagnose a node that "should" have been consolidated but was not.
   </div>
 
+  <span class="eyebrow">Part 1 · Start simple</span>
+  <h2>The mental model</h2>
+  <p>Provisioning answers "we need more room". Consolidation answers the opposite question, all the time: <strong>could the Pods running now fit on fewer, or cheaper, nodes?</strong> If yes, Karpenter moves them and gives the spare machines back.</p>
+  <ol>
+    <li>Karpenter looks for nodes it could remove: empty ones first, then groups of nodes, then single nodes.</li>
+    <li>For each candidate, it simulates: would every Pod on it fit somewhere else, perhaps with one smaller replacement node?</li>
+    <li>If yes, and nothing forbids it, it marks the node so no new Pods land there and starts any replacement.</li>
+    <li>Once the replacement is ready, it drains the old node gently, respecting PodDisruptionBudgets, and deletes it.</li>
+  </ol>
+  <table>
+    <tr><th>Action</th><th>When</th><th>Example</th></tr>
+    <tr><td>Delete</td><td>All the node's Pods fit on free space elsewhere</td><td>A node running 1 Pod, with room for it on another node</td></tr>
+    <tr><td>Replace</td><td>The Pods fit on free space elsewhere plus one cheaper node</td><td>An 8 vCPU node running 2 vCPU of Pods becomes a 2 vCPU node</td></tr>
+  </table>
+
+  <h2>Our example: <code>hello-api</code> scales back down</h2>
+
+  <h3>Stage A: the evening scale-in</h3>
+  <p>Traffic drops in the evening and <code>hello-api</code> goes from 30 replicas to 4:</p>
+  <pre><code>kubectl scale deployment hello-api --replicas 4</code></pre>
+  <p>The nodes bought for 30 replicas are now mostly empty. Nothing is Pending, so provisioning has nothing to do. This is consolidation's job.</p>
+
+  <h3>Stage B: watch Karpenter repack</h3>
+  <p>The starter NodePool uses <code>consolidationPolicy: WhenEmptyOrUnderutilized</code> and <code>consolidateAfter: 1m</code>. Watch for a few minutes:</p>
+  <pre><code>kubectl get nodeclaims -w
+kubectl get pods -l app=hello-api -o wide -w</code></pre>
+  <p><strong>What happens:</strong></p>
+  <ol>
+    <li>For one minute after the last Pod left each node, nothing. <code>consolidateAfter</code> waits for the cluster to settle.</li>
+    <li>Nodes that are now empty are deleted first.</li>
+    <li>For a node that still runs a couple of <code>hello-api</code> Pods, Karpenter checks whether those Pods fit on other nodes. If they do, the node is deleted. If they would fit on one smaller, cheaper node, it launches that node first.</li>
+    <li>The node being removed gets the <code>karpenter.sh/disrupted:NoSchedule</code> taint. Its <code>hello-api</code> Pods are evicted, kube-scheduler places the replacements elsewhere, and the instance is terminated.</li>
+    <li>You end with fewer, smaller nodes, and four <code>hello-api</code> replicas still Running.</li>
+  </ol>
+
+  <h3>Stage C: a PDB that blocks everything</h3>
+  <p>Someone adds a PodDisruptionBudget to protect <code>hello-api</code>, but sets it to allow no disruptions at all:</p>
+  <pre><code>apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: hello-api
+spec:
+  maxUnavailable: 0        # "never evict any hello-api Pod"
+  selector:
+    matchLabels:
+      app: hello-api</code></pre>
+  <p>Scale up and back down again. This time the half-empty nodes stay, and Karpenter says why on the node:</p>
+  <pre><code>$ kubectl describe node ip-10-0-72-140.eu-west-2.compute.internal | grep Unconsolidatable
+  Normal  Unconsolidatable  40s  karpenter  pdb default/hello-api prevents pod evictions</code></pre>
+  <p>The fix is a PDB that protects without freezing: <code>maxUnavailable: 1</code>. Karpenter may then move one <code>hello-api</code> Pod at a time, and the other replicas keep serving.</p>
+  <table>
+    <tr><th>PDB</th><th>Effect on consolidation</th></tr>
+    <tr><td>None</td><td>Pods can all be evicted at once. Fine for tests, risky for real services.</td></tr>
+    <tr><td><code>maxUnavailable: 1</code></td><td>One Pod at a time moves. Nodes still consolidate. The usual choice.</td></tr>
+    <tr><td><code>maxUnavailable: 0</code></td><td>Nothing can be evicted. Every node running this app is stuck.</td></tr>
+  </table>
+
+  <span class="eyebrow">Part 2 · Dive deep</span>
+
   <h2>Two actions</h2>
   <ul>
     <li><strong>Delete.</strong> <q>A node is eligible for deletion if all of its pods can run on free capacity of other nodes in the cluster.</q></li>
@@ -103,6 +162,15 @@ Normal  Unconsolidatable  33s  karpenter  can't replace with a lower-priced node
     <p>Consolidation savings are real: they come from removing the slack that every node-group cluster carries. The cost is that Pods move often, so the cluster becomes a continuous test of your graceful-shutdown handling. Platform teams that do this well publish a short contract for application teams: handle SIGTERM and drain in-flight work, run at least two replicas with a PDB that allows one disruption, set realistic requests, keep startup under a minute. Teams that cannot meet it go to a NodePool with <code>WhenEmpty</code> or <code>Balanced</code> and a longer <code>consolidateAfter</code>, and pay a little more for it. Making that trade explicit, per NodePool, is better than one global setting that is wrong for half the workloads.</p>
   </div>
 
+  <h2>Troubleshooting checklist</h2>
+  <ul>
+    <li><strong>A half-empty node never goes away:</strong> <code>kubectl describe node</code> and look for <code>Unconsolidatable</code> events. They name the PDB, annotation or reason.</li>
+    <li><strong>Nothing consolidates at all:</strong> check the policy (<code>WhenEmpty</code> never moves running Pods), <code>consolidateAfter: Never</code>, and budgets of <code>nodes: "0"</code>.</li>
+    <li><strong>Nodes come and go every few minutes:</strong> <code>consolidateAfter</code> is too short for how often the workload scales. Raise it, or try <code>Balanced</code>.</li>
+    <li><strong>An extra node appears during every rollout:</strong> surge Pods have nowhere to go on tightly packed nodes. Expected; tune <code>maxSurge</code> on very large Deployments.</li>
+    <li><strong>Spot nodes are never replaced with cheaper spot nodes:</strong> spot-to-spot replacement needs the alpha <code>SpotToSpotConsolidation</code> feature gate and at least 15 cheaper instance type options.</li>
+  </ul>
+
   <div class="hand">
     <h3>✍️ Do it by hand</h3>
     <p>Three nodes: A is 8 vCPU running 2 vCPU of Pods, B is 8 vCPU running 6 vCPU, C is 4 vCPU running 1 vCPU. Prices are proportional to vCPU. Policy is <code>WhenEmptyOrUnderutilized</code>, no PDBs block anything.</p>
@@ -120,10 +188,21 @@ Normal  Unconsolidatable  33s  karpenter  can't replace with a lower-priced node
     </details>
   </div>
 
+  <h2>Words from this lesson</h2>
+  <table>
+    <tr><th>Term</th><th>Meaning</th></tr>
+    <tr><td>Consolidation</td><td>Karpenter removing or replacing nodes so the same Pods run on less, or cheaper, capacity.</td></tr>
+    <tr><td>Delete / replace</td><td>The two consolidation actions: remove a node outright, or swap it (or several) for one cheaper node.</td></tr>
+    <tr><td><code>consolidationPolicy</code></td><td><code>WhenEmpty</code>, <code>Balanced</code> or <code>WhenEmptyOrUnderutilized</code>: which nodes may be considered.</td></tr>
+    <tr><td><code>consolidateAfter</code></td><td>How long a node must go without Pods arriving or leaving before it is a candidate.</td></tr>
+    <tr><td><code>Unconsolidatable</code></td><td>The event Karpenter puts on a node to say why it was not consolidated.</td></tr>
+    <tr><td>Spot-to-spot</td><td>Replacing a spot node with a cheaper spot node. Alpha, behind a feature gate.</td></tr>
+  </table>
+
   <h2>Where this goes next</h2>
   <p>Consolidation is one of several reasons a node is taken away. Lesson 5 covers the others (drift, expiry, interruption, repair), the controller that drains nodes, and the budgets that keep it all at a pace you choose.</p>
 
-  <h2 id="references">Sources</h2>
+  <h2 id="references">Official references</h2>
   <ul>
     <li><a href="https://karpenter.sh/docs/concepts/disruption/#consolidation">Disruption: consolidation</a>, including Balanced, spot consolidation and Unconsolidatable events</li>
     <li><a href="https://karpenter.sh/docs/concepts/disruption/#disruption-controller">Disruption controller</a>: the taint, pre-spin and delete sequence</li>
@@ -140,7 +219,8 @@ Normal  Unconsolidatable  33s  karpenter  can't replace with a lower-priced node
  {"q":"What is the default consolidationPolicy and consolidateAfter?","options":["WhenEmpty and 5m","WhenEmptyOrUnderutilized and 0s","Balanced and 1m","There is no default; consolidation is off"],"answer":1,"why":"Karpenter defaults to the most aggressive setting. Many production NodePools raise consolidateAfter."},
  {"q":"Why does single-node spot-to-spot replacement require at least 15 cheaper instance type options?","options":["EC2 Fleet rejects fewer","To avoid racing down to the cheapest, most interruptible spot type","It is a licensing limit","It speeds up the simulation"],"answer":1,"why":"Keeping flexibility means the replacement is likely to be as available as the node it replaces."},
  {"q":"What does Karpenter do before deleting a node it is replacing?","options":["Nothing, it deletes and then launches","Taints it, launches the replacement and waits for it to be ready","Asks kube-scheduler for permission","Disables the PDBs on the node"],"answer":1,"why":"Replacement first means Pods always have somewhere to go. If the replacement never initialises, the old node is untainted and kept."},
- {"q":"A node should have been consolidated but was not. What is the quickest first check?","options":["Restart Karpenter","Read the node's Unconsolidatable events","Delete the NodePool","Raise the batch duration"],"answer":1,"why":"Karpenter records why it skipped a node: a blocking PDB, do-not-disrupt, no cheaper replacement and so on."}
+ {"q":"A node should have been consolidated but was not. What is the quickest first check?","options":["Restart Karpenter","Read the node's Unconsolidatable events","Delete the NodePool","Raise the batch duration"],"answer":1,"why":"Karpenter records why it skipped a node: a blocking PDB, do-not-disrupt, no cheaper replacement and so on."},
+ {"q": "hello-api's PDB says maxUnavailable: 0. What does consolidation do with nodes running hello-api?", "options": ["Evicts the Pods anyway", "Leaves those nodes alone and reports Unconsolidatable", "Replaces them with larger nodes", "Deletes the PDB"], "answer": 1, "why": "Consolidation evicts through the Eviction API. A PDB that allows no disruptions blocks every eviction, so the node is skipped and an Unconsolidatable event says why."}
 ]
 </script>
 <script src="lessons.js"></script>

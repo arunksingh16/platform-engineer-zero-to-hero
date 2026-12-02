@@ -18,6 +18,56 @@
     Explain what an offering is, describe how Karpenter turns a batch into a launch request, say why the cheapest spot instance is not always the one you get, predict what happens on an insufficient capacity error, and size a NodePool so that spot stays available.
   </div>
 
+  <span class="eyebrow">Part 1 · Start simple</span>
+  <h2>The mental model</h2>
+  <p>A NodePool allows a <em>set</em> of machines. For each batch of Pending Pods, Karpenter turns that set into a short list of good candidates and lets the cloud pick one. Three ideas carry the whole lesson:</p>
+  <ol>
+    <li><strong>An offering</strong> is one instance type, in one zone, with one capacity type. Karpenter chooses between offerings, not just instance types.</li>
+    <li><strong>Cheaper capacity comes first</strong>: reserved, then spot, then on-demand, among what the NodePool allows.</li>
+    <li><strong>The cloud can say no.</strong> When it does, Karpenter marks that offering unavailable for a few minutes and tries the next one. The more offerings you allow, the less a "no" hurts.</li>
+  </ol>
+  <table>
+    <tr><th>Capacity type</th><th>Price</th><th>Can the cloud take it back?</th><th>Karpenter's preference</th></tr>
+    <tr><td><code>reserved</code></td><td>Already paid for</td><td>No (until the reservation ends)</td><td>First</td></tr>
+    <tr><td><code>spot</code></td><td>Much lower</td><td>Yes, with two minutes' notice</td><td>Second</td></tr>
+    <tr><td><code>on-demand</code></td><td>List price</td><td>No</td><td>Last</td></tr>
+  </table>
+
+  <h2>Our example: <code>hello-api</code> moves to spot</h2>
+  <p><code>hello-api</code> is stateless, runs several replicas and starts in seconds. That makes it a good spot workload: losing one node costs a few Pod restarts, not an outage.</p>
+
+  <h3>Stage A: on-demand only</h3>
+  <p>With the starter NodePool from lesson 2, every node <code>hello-api</code> gets is on-demand:</p>
+  <pre><code>$ kubectl get nodeclaims
+NAME            TYPE         CAPACITY    ZONE         NODE                                        READY   AGE
+default-x7k2p   c7i.large    on-demand   eu-west-2a   ip-10-0-41-17.eu-west-2.compute.internal    True    1h
+default-q4n8d   m7i.2xlarge  on-demand   eu-west-2b   ip-10-0-72-140.eu-west-2.compute.internal   True    58m</code></pre>
+
+  <h3>Stage B: allow spot as well</h3>
+  <p>Change one requirement in the <code>default</code> NodePool:</p>
+  <pre><code>        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["spot", "on-demand"]</code></pre>
+  <p>Then scale <code>hello-api</code> from 20 to 30.</p>
+  <p><strong>What happens:</strong></p>
+  <ol>
+    <li>The ten new Pods form a batch. Karpenter packs them and finds the smallest instance types that fit.</li>
+    <li>Spot is now allowed, and it is preferred over on-demand. Karpenter sends EC2 Fleet a list of suitable spot types, not just one.</li>
+    <li>Fleet picks a type with a good mix of low price and low chance of interruption. The new NodeClaim shows <code>CAPACITY spot</code>.</li>
+    <li>The two existing on-demand nodes are not touched by provisioning. Consolidation may later replace them with cheaper capacity (lesson 4).</li>
+  </ol>
+
+  <h3>Stage C: why a narrow pool breaks first</h3>
+  <p>Imagine someone "tidies" the NodePool to a single type: <code>node.kubernetes.io/instance-type In [m5.large]</code>, spot only. That pool now has one offering per zone. On a busy day EC2 answers "insufficient capacity" for all of them, and the Pods stay Pending. The broad pool from Stage B has hundreds of offerings, so the same busy day costs it a few milliseconds while Karpenter tries the next one. The lab below lets you try both.</p>
+  <table>
+    <tr><th></th><th>Narrow pool (one type, spot only)</th><th>Broad pool (c/m/r families, spot + on-demand)</th></tr>
+    <tr><td>Offerings</td><td>About 3</td><td>Hundreds</td></tr>
+    <tr><td>Spot runs out for one type</td><td>Pods Pending</td><td>Next spot type, almost instantly</td></tr>
+    <tr><td>Spot runs out everywhere</td><td>Pods Pending</td><td>Falls back to on-demand</td></tr>
+  </table>
+
+  <span class="eyebrow">Part 2 · Dive deep</span>
+
   <h2>Offerings</h2>
   <p>Karpenter does not think in instance types alone. It thinks in <strong>offerings</strong>: one instance type, in one zone, with one capacity type. <code>m7g.xlarge</code> in <code>eu-west-1a</code> on spot is one offering; the same type on-demand is another. Each offering has a price and can be available or not.</p>
   <p>A flexible NodePool that allows 300 instance types across 3 zones and 2 capacity types has about 1,800 offerings. A NodePool pinned to <code>m5.large</code> on spot in one zone has exactly one. That number is the best single predictor of how well Karpenter will behave under pressure.</p>
@@ -94,6 +144,15 @@
     <p>In mature fleets the NodePool rarely lists instance types. It lists properties: category, generation, minimum CPU or memory, architecture, maybe network bandwidth. Teams that inherited node groups often begin with a hand-picked list of five types, and their first real Karpenter win is deleting that list. The second is moving to arm64 where images allow it. Watch the controller's provisioning logs for which types it actually chooses; if it always picks the same one, your constraints are doing the choosing, not Karpenter.</p>
   </div>
 
+  <h2>Troubleshooting checklist</h2>
+  <ul>
+    <li><strong>Every new node is on-demand although spot is allowed:</strong> spot offerings may be cached as unavailable after insufficient capacity errors (3 minutes), or Pod constraints narrow the choice to types with little spot capacity.</li>
+    <li><strong>Pods Pending with insufficient capacity errors in the log:</strong> the NodePool allows too few instance types. Widen categories and generations, and use <code>minValues</code>.</li>
+    <li><strong>The chosen spot type is not the cheapest:</strong> expected. Price-capacity-optimized weighs interruption risk as well as price.</li>
+    <li><strong>Pods stuck in <code>ContainerCreating</code> on small nodes:</strong> <code>maxPods</code> is above the instance's IP limit (AWS VPC CNI).</li>
+    <li><strong>Karpenter always picks the same type:</strong> your constraints are choosing, not Karpenter. Look for a hidden instance-type selector.</li>
+  </ul>
+
   <div class="hand">
     <h3>✍️ Do it by hand</h3>
     <ol>
@@ -110,10 +169,22 @@
     </details>
   </div>
 
+  <h2>Words from this lesson</h2>
+  <table>
+    <tr><th>Term</th><th>Meaning</th></tr>
+    <tr><td>Offering</td><td>One instance type in one zone with one capacity type, with its own price and availability.</td></tr>
+    <tr><td>Capacity type</td><td><code>reserved</code>, <code>spot</code> or <code>on-demand</code>, preferred in that order.</td></tr>
+    <tr><td>ICE</td><td>Insufficient capacity error: the cloud has none of that offering right now. Cached as unavailable for 3 minutes.</td></tr>
+    <tr><td>Price-capacity-optimized</td><td>The EC2 Fleet spot strategy that balances low price against low interruption risk.</td></tr>
+    <tr><td>Fallback</td><td>Moving to the next capacity type when no offering of the preferred one is left.</td></tr>
+    <tr><td>Allocatable</td><td>What a node can actually give Pods after the kubelet, the OS, the hypervisor and DaemonSets take their share.</td></tr>
+    <tr><td>NodeOverlay</td><td>An alpha resource that adjusts the price or resources Karpenter assumes for matching instance types.</td></tr>
+  </table>
+
   <h2>Where this goes next</h2>
   <p>Everything so far adds nodes. Lesson 4 is how Karpenter takes them away, which is where most of the savings and most of the surprises come from.</p>
 
-  <h2 id="references">Sources</h2>
+  <h2 id="references">Official references</h2>
   <ul>
     <li><a href="https://karpenter.sh/docs/faq/">FAQ</a>: dynamic instance selection, the 60 types passed to EC2 Fleet, spot shortages, DaemonSet overhead</li>
     <li><a href="https://karpenter.sh/docs/concepts/nodepools/">NodePools</a>: capacity type priority, the 3 minute unavailable cache and fallback</li>
@@ -132,7 +203,8 @@
  {"q":"In what order does Karpenter prefer capacity types when several are allowed?","options":["On-demand, spot, reserved","Spot, on-demand, reserved","Reserved, spot, on-demand","Whichever is cheapest that hour"],"answer":2,"why":"Reserved capacity is already paid for, spot is cheaper than on-demand, and on-demand is the fallback."},
  {"q":"Spot returns insufficient capacity for an offering. What happens?","options":["Karpenter retries the same offering every second","The offering is cached as unavailable for 3 minutes and Karpenter tries other offerings, falling back to a lower-priority capacity type if needed","The NodePool is disabled","The Pods are deleted"],"answer":1,"why":"Caching the failure lets Karpenter make progress with other offerings immediately instead of hammering one that is empty."},
  {"q":"Why might Karpenter launch a spot type that is not the cheapest?","options":["A bug in the pricing cache","EC2 Fleet's price-capacity-optimized strategy also weighs interruption risk","It always picks the largest type","Spot prices are ignored"],"answer":1,"why":"A deeper capacity pool interrupts less often, which usually costs less overall."},
- {"q":"What is the most effective defence against spot shortages?","options":["Pinning one well-known instance type","Allowing as many distinct instance types as possible","Raising the batch duration","Using only one zone"],"answer":1,"why":"Diversity gives Karpenter and Fleet more pools to draw from, and the same diversity helps on-demand when spot is short."}
+ {"q":"What is the most effective defence against spot shortages?","options":["Pinning one well-known instance type","Allowing as many distinct instance types as possible","Raising the batch duration","Using only one zone"],"answer":1,"why":"Diversity gives Karpenter and Fleet more pools to draw from, and the same diversity helps on-demand when spot is short."},
+ {"q": "After adding spot to hello-api's NodePool, what happens to the two existing on-demand nodes?", "options": ["They are terminated immediately", "Provisioning leaves them alone; consolidation may replace them later if that is cheaper", "They are converted to spot in place", "They are cordoned forever"], "answer": 1, "why": "Provisioning only adds capacity for Pending Pods. Changing existing nodes to cheaper capacity is consolidation's job."}
 ]
 </script>
 <script src="lessons.js"></script>

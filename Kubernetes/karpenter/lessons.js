@@ -14,5 +14,6 @@ const COURSE = {
     { n: 6, file: "06-day-two-operations.html", title: "Running Karpenter on day two", blurb: "AMI rollouts, cluster upgrades, controller placement, IAM, versions, metrics and GitOps." },
     { n: 7, file: "07-production-pitfalls.html", title: "Production pitfalls and the incident playbook", blurb: "Fifteen failure modes seen in real fleets: symptom, cause, fix." },
     { n: 8, file: "08-platform-design.html", title: "Designing a Karpenter platform", blurb: "A reference NodePool layout, tenancy, managed Karpenter (EKS Auto Mode, AKS NAP), other providers and sources." },
+    { n: 9, file: "09-quick-reference.html", title: "Quick reference: labs, checklist and glossary", blurb: "The course on one page: the hello-api story, a lab sequence, a symptom-to-check table, which lever to pull, a glossary and official references." },
   ],
 };
