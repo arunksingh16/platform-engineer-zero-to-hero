@@ -5,6 +5,8 @@ const LESSONS = COURSE.lessons;
 const KEY = COURSE.key + "-progress";
 // where "up" goes: the site index for a top-level course, the parent course for a child folder
 const UP = COURSE.up || { href: "../index.html", label: "↖ Courses" };
+// course.js sits at the site root, so the search page is next to it whatever the course depth
+const SEARCH_HREF = document.currentScript ? new URL("search.html", document.currentScript.src).href : "../search.html";
 
 function storageNotice(error) {
   console.warn("Course progress could not be saved or loaded.", error);
@@ -90,7 +92,7 @@ const store = {
   if (list) {
     const bar = document.createElement("header");
     bar.className = "top";
-    bar.innerHTML = `<a href="${UP.href}">${UP.label}</a><span>${COURSE.title}</span>`;
+    bar.innerHTML = `<a href="${UP.href}">${UP.label}</a><span>${COURSE.title}</span><a class="top-search" href="${SEARCH_HREF}">Search</a>`;
     skip.after(bar);
 
     const completed = LESSONS.filter((l) => done[l.n]).length;
@@ -116,7 +118,7 @@ const store = {
   const header = document.createElement("header");
   header.className = "top";
   const ticks = LESSONS.map((l) => `<i class="${done[l.n] ? "on" : ""}"></i>`).join("");
-  header.innerHTML = `<a href="${UP.href}">${UP.label}</a><a href="index.html">${COURSE.title}</a><div class="bar">${ticks}</div><span>Lesson ${n} / ${LESSONS.length}</span>`;
+  header.innerHTML = `<a href="${UP.href}">${UP.label}</a><a href="index.html">${COURSE.title}</a><div class="bar">${ticks}</div><span>Lesson ${n} / ${LESSONS.length}</span><a class="top-search" href="${SEARCH_HREF}">Search</a>`;
   header.querySelector(".bar").setAttribute("aria-label", `${LESSONS.filter((l) => done[l.n]).length} of ${LESSONS.length} lessons complete`);
   header.querySelector(".bar").setAttribute("role", "img");
   skip.after(header);

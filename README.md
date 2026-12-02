@@ -1,6 +1,6 @@
 # Platform Engineering: Zero to Hero
 
-A practical, self-guided learning path for platform engineering. Fourteen published tracks cover ByteSize: How LLMs work, Networking fundamentals, Link and host networking, Kubernetes fundamentals, Kubernetes production engineering, CNI networking, Ingress/gateways/service mesh, GitOps, OpenShift, AKS, Observability, Code analysis, AI infrastructure and inference engineering. Other topics below remain roadmap items rather than published lessons.
+A practical, self-guided learning path for platform engineering. Fifteen published tracks cover ByteSize: How LLMs work, Networking fundamentals, Link and host networking, Kubernetes fundamentals, Kubernetes production engineering, CNI networking, Ingress/gateways/service mesh, GitOps, Karpenter, OpenShift, AKS, Observability, Code analysis, AI infrastructure and inference engineering. Other topics below remain roadmap items rather than published lessons.
 Access github pages - https://arunksingh16.github.io/platform-engineer-zero-to-hero
 
 ## Courses
@@ -17,6 +17,7 @@ Access github pages - https://arunksingh16.github.io/platform-engineer-zero-to-h
 | Kubernetes: Pod networking and the CNI | Available | The network model, the packet path and MTU, NetworkPolicy enforcement, Flannel/Calico/Cilium/cloud CNIs, and eBPF |
 | [Kubernetes: Ingress, gateways and service mesh](Kubernetes/traffic/index.html) | Available | Ingress controllers, Gateway API, Kong/API gateways, Istio and service mesh decisions |
 | [Kubernetes: GitOps](Kubernetes/gitops/index.html) | Available | 8 lessons: OpenGitOps principles and the pull model, config repository design, Argo CD, Flux, ApplicationSets and multi-cluster fleets, promotion, progressive delivery with Argo Rollouts/Flagger, secrets, policy, drift and recovery |
+| [Kubernetes: Karpenter in production](Kubernetes/karpenter/index.html) | Available | 8 lessons: the provisioning loop and batching, NodePools and NodeClasses, instance selection and spot, consolidation policies, drift/expiry/interruption and disruption budgets, day-two operations, fifteen production pitfalls, platform design including EKS Auto Mode and AKS node auto-provisioning |
 | Kubernetes platforms: OpenShift for senior SREs | Available | Operator-managed architecture, installation, MachineConfig and updates, OLM, OAuth and SCCs, OVN-Kubernetes, routers, storage, multi-tenancy, etcd and operations, fleet management |
 | Kubernetes platforms: AKS production operations | Available | Ownership, node pools, Entra/workload identity, Azure CNI and IP budgeting, ingress/egress/DNS, autoscaling, upgrades, CSI storage, recovery and incident response |
 | Kubernetes platforms: EKS | Planned | AWS specifics layered on the vendor-neutral course; lessons are not published yet |
@@ -45,14 +46,25 @@ Then open <http://localhost:8000>. The site has no build step or runtime depende
 3. Under **Build and deployment**, choose **Deploy from a branch**, select `main` and `/(root)`, then save.
 4. Wait for the deployment. The site URL is `https://<owner>.github.io/<repository>/`.
 
+## Search
+
+`search.html` is a dependency-free, client-side search over every lesson. It reads `search-index.json`, which is generated from the HTML and committed, because GitHub Pages serves this site as static files. After adding or editing lessons, rebuild the index and commit it with the change:
+
+```sh
+python3 tools/build_search_index.py          # rewrite search-index.json
+python3 tools/build_search_index.py --check  # exit 1 if it is out of date
+```
+
 The root `index.html` is the catalog page. Each course lives in its own directory; internal lesson links are relative to that directory and should stay there.
 
 ## Repository structure
 
 ```text
 index.html                 Course catalog
+search.html, search.js     Client-side search page
+search-index.json          Generated search index (tools/build_search_index.py)
 style.css                  Site-wide theme, shared by every course
-course.js                  Shared engine: lesson nav, progress, quiz
+course.js                  Shared engine: lesson nav, progress, quiz, search link
 Networking/                Network foundations with AWS, Azure and VM mappings
   link-and-host/           Starter sub-course: NICs, broadcast, ARP, VLANs, Netplan, KVM hosts
   index.html
@@ -74,6 +86,7 @@ Kubernetes/                Course
   cni/                     Child course: Pod networking and the CNI (5 lessons)
   traffic/                 Child course: Ingress, gateways and service mesh (5 lessons)
   gitops/                  Child course: GitOps with Argo CD and Flux (8 lessons)
+  karpenter/               Child course: Karpenter in production (8 lessons)
     diagrams/              Archify diagrams (HTML + .delivery.json receipts)
   production/              Advanced operations handbook (12 modules, labs, runbooks)
   openshift/               Platform track: OpenShift for senior SREs (15 lessons)

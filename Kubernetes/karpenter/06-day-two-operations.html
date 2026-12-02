@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>6. Running Karpenter on day two · Karpenter in production</title>
+<meta name="description" content="Operating Karpenter: staged AMI rollouts, Kubernetes upgrades through drift, where the controller runs, IAM, interruption infrastructure, upgrading Karpenter and its CRDs, the support policy, metrics, alerts and GitOps.">
+<link rel="stylesheet" href="../../style.css">
+</head>
+<body data-lesson="6">
+<main>
+  <span class="tag">Lesson 6</span>
+  <h1>Running Karpenter on day two</h1>
+  <p class="lead">Installing Karpenter takes an afternoon. Running it means rolling a new node image every week or two, upgrading Kubernetes and Karpenter itself several times a year, and knowing from a dashboard, not from a customer, when provisioning has stopped. This lesson is the operating manual.</p>
+
+  <div class="goal">
+    <h3>By the end you can…</h3>
+    Roll a new AMI through environments at a pace you control, explain how a control-plane upgrade rolls nodes, place and secure the controller, upgrade Karpenter and its CRDs safely, and name the metrics and alerts that tell you it is healthy.
+  </div>
+
+  <h2>Node images: pin in production</h2>
+  <p>Lesson 5 showed that a new AMI matched by <code>amiSelectorTerms</code> drifts every node. That makes the AMI selector the most powerful line in your configuration. Karpenter's own guidance is blunt: it <q>heavily recommends against</q> <code>@latest</code> in production, <q>unless you are doing this in a pre-production environment or are willing to accept the risk that a faulty AMI may cause downtime</q>.</p>
+  <p>A staged rollout that works:</p>
+  <ol>
+    <li><strong>Test clusters</strong> use <code>alias: al2023@latest</code> (or <code>bottlerocket@latest</code>). New images arrive there automatically and soak.</li>
+    <li><strong>Production</strong> pins a version: <code>alias: al2023@v20261115</code>. Promoting an image is a pull request that changes that string, reviewed like any other change.</li>
+    <li>The production NodePools carry a <code>Drifted</code> budget of one or two nodes, so the rollout is slow and can be paused by setting it to <code>"0"</code>.</li>
+    <li>One small canary NodePool with its own EC2NodeClass can take the new pin first.</li>
+  </ol>
+  <p>This is the same promotion idea as the <a href="../gitops/06-promotion.html">GitOps promotion lesson</a>: promote a tested, immutable artefact by changing one reference in Git. Custom AMIs fit the same pattern if they are selected by an immutable ID or a version tag rather than a moving one.</p>
+
+  <h2>Kubernetes upgrades roll nodes for you</h2>
+  <p>With an EKS-optimised alias, the AMI depends on the cluster's Kubernetes version. Upgrade the control plane and the alias resolves to images for the new version, so every node drifts and Karpenter replaces them, replacement first, respecting PDBs and drift budgets. There is no separate "upgrade the node groups" step. The FAQ describes exactly this flow.</p>
+  <p>Before you upgrade the control plane, check two things:</p>
+  <ul>
+    <li><strong>The compatibility matrix.</strong> Each Kubernetes minor needs a minimum Karpenter version. As of v1.15, Kubernetes 1.35 needs Karpenter 1.9 or later and 1.36 needs 1.13 or later. Upgrade Karpenter first.</li>
+    <li><strong>Pinned aliases.</strong> If production pins <code>al2023@vYYYYMMDD</code>, the pin must be a release that supports the new Kubernetes version, or nodes stay on the old kubelet.</li>
+  </ul>
+
+  <h2>Where the controller runs</h2>
+  <p>Karpenter must not run on nodes it manages. If it did, consolidation could remove the node hosting the controller, and a cluster with no Karpenter cannot buy a node to run Karpenter. The getting-started guide runs the <code>kube-system</code> and Karpenter namespaces on a small managed node group or on Fargate. Run two replicas (only the leader acts; the other takes over), spread them across zones, and give them a PDB.</p>
+
+  <h2>Identity and permissions (AWS)</h2>
+  <ul>
+    <li><strong>Controller identity.</strong> The controller needs AWS permissions to describe instance types and pricing, create and terminate instances through EC2 Fleet, pass the node role, read the interruption queue and, since v1.12, call <code>ec2:DescribeInstanceStatus</code>. The getting-started guide grants them through IAM Roles for Service Accounts and a CloudFormation template; use that template as the reference rather than writing the policy from memory.</li>
+    <li><strong>Node identity.</strong> The EC2NodeClass names a node role (or instance profile). The cluster must recognise that role, through an EKS access entry or the older <code>aws-auth</code> mapping, or new nodes launch and never register.</li>
+    <li><strong>Least privilege.</strong> Karpenter's threat model page explains how its policy scopes actions with tags so the controller can only touch instances it created. Keep those conditions.</li>
+  </ul>
+
+  <h2>Upgrading Karpenter itself</h2>
+  <ul>
+    <li><strong>CRDs first.</strong> Helm installs CRDs from a chart's <code>crds/</code> folder only on first install and never upgrades them. Use the separate <code>karpenter-crd</code> chart so CRDs move with the controller.</li>
+    <li><strong>Read the upgrade guide for every minor.</strong> Some releases change behaviour without a breaking API change; v1.14, for example, changed the order in which every NodePool considers consolidation candidates. Some add hashing that marks nodes as drifted (v1.12 added drift on the CA bundle).</li>
+    <li><strong>Pick a support track.</strong> Regular releases are supported only until the next minor. Every six months one minor is designated LTS and supported for twelve months, with at most two LTS releases supported at once. Platform teams that cannot upgrade monthly should run LTS.</li>
+    <li><strong>Upgrade in a lower environment first</strong>, the same way as the AMI, and watch the metrics below for a day.</li>
+  </ul>
+
+  <h2>Knowing it is healthy</h2>
+  <p>Karpenter exports Prometheus metrics. A small set covers most incidents:</p>
+  <table>
+    <tr><th>Question</th><th>Metric</th><th>Alert when</th></tr>
+    <tr><td>Are Pods waiting on Karpenter?</td><td><code>karpenter_scheduler_unschedulable_pods_count</code>, <code>karpenter_pods_provisioning_unbound_time_seconds</code></td><td>Unschedulable Pods persist for several minutes</td></tr>
+    <tr><td>Is the cloud refusing launches?</td><td><code>karpenter_cloudprovider_errors_total</code>, <code>karpenter_cloudprovider_instance_launch_failures_total</code></td><td>Sustained error rate, especially quota or permission errors</td></tr>
+    <tr><td>Is a NodePool near its limit?</td><td><code>karpenter_nodepools_usage</code> against <code>karpenter_nodepools_limit</code></td><td>Above 80% of a limit</td></tr>
+    <tr><td>How much is being disrupted, and why?</td><td><code>karpenter_voluntary_disruption_decisions_total</code>, <code>karpenter_nodeclaims_disrupted_total</code></td><td>Spikes after a config change; a drift wave you did not expect</td></tr>
+    <tr><td>Are drains getting stuck?</td><td><code>karpenter_nodes_termination_duration_seconds</code></td><td>Termination taking hours</td></tr>
+    <tr><td>Are spot interruptions arriving?</td><td><code>karpenter_interruption_received_messages_total</code></td><td>Unusual rate in one pool or zone</td></tr>
+    <tr><td>Is the controller in sync?</td><td><code>karpenter_cluster_state_synced</code></td><td>Not synced for more than a few minutes</td></tr>
+  </table>
+  <p>Events tell the story per object: <code>Nominated</code> on Pods, <code>Unconsolidatable</code> and <code>DisruptionBlocked</code> on nodes and NodeClaims, and the NodePool's status conditions. Structured logs from the controller (<code>found provisionable pod(s)</code>, <code>created nodeclaim</code>, <code>launched nodeclaim</code>, <code>disrupting node(s)</code>) are the timeline when you need one.</p>
+
+  <h2>Karpenter and GitOps</h2>
+  <p>NodePools and NodeClasses are platform configuration and belong in Git with the rest of it. Three practical notes: write quantities as strings so the stored and desired values match; remember that merging a NodeClass or requirements change is a fleet-wide rollout, so give those files code owners; and let Argo CD or Flux manage the Karpenter Helm release and the <code>karpenter-crd</code> chart as two applications with the CRDs synced first. Do not let GitOps manage NodeClaims; they are Karpenter's runtime objects, like Pods.</p>
+
+  <div class="callout">
+    <h3>Teacher's note</h3>
+    <p>Day two is mostly about one idea: every change you make to Karpenter's configuration is a change to every node it owns, applied gradually. So you treat config changes the way you treat application deploys. Test it in a lower environment, promote it with a reviewed change, roll it out at a known pace, and watch a dashboard while it happens.</p>
+  </div>
+
+  <div class="callout">
+    <h3>Engineer's note</h3>
+    <p>AWS also offers Zonal Shift integration (opt-in since v1.12): when an Application Recovery Controller zonal shift is active for the cluster, Karpenter stops launching nodes in the impaired zone. If your workloads spread across zones and you already use zonal shift for load balancers, enable it so new capacity does not keep landing in the zone you are draining traffic away from. Separately, large fleets should watch EC2 API usage: Karpenter's docs include a task on monitoring it, because many controllers in one account share the same API rate limits.</p>
+  </div>
+
+  <div class="hand">
+    <h3>✍️ Do it by hand</h3>
+    <ol>
+      <li>Production uses <code>al2023@latest</code>. A bad image is published on Saturday. What happens, and what two changes prevent it?</li>
+      <li>You upgrade the EKS control plane to a new minor on Karpenter 1.8. The matrix says the new version needs 1.13. What could go wrong?</li>
+      <li>After a Karpenter upgrade the new NodePool field you rely on is "unknown". What was missed?</li>
+      <li>The controller Deployment runs on a Karpenter-managed node. Describe the failure that this risks.</li>
+    </ol>
+    <details><summary>Show answer</summary>
+      <p>1) Karpenter resolves <code>@latest</code> to the new image, every node drifts, and the rollout proceeds at the budget's pace, replacing healthy nodes with broken ones. Pin the version in production and promote by pull request after testing; keep a small <code>Drifted</code> budget so a bad rollout is slow and easy to pause.</p>
+      <p>2) An unsupported Karpenter may mis-handle the new version: wrong AMI resolution, missing API support, failed launches. Upgrade Karpenter to a compatible version first, then the control plane.</p>
+      <p>3) The CRDs were not upgraded. Helm does not upgrade CRDs in a chart's <code>crds/</code> folder; use the <code>karpenter-crd</code> chart and upgrade it with the controller.</p>
+      <p>4) Consolidation or expiry removes that node. The controller Pod goes Pending, and the only thing that could buy a node for it is the controller itself. Provisioning stops cluster-wide until someone intervenes. Run it on a managed node group or Fargate.</p>
+    </details>
+  </div>
+
+  <h2>Where this goes next</h2>
+  <p>Lesson 7 collects the failure modes from the whole course, and a few more, into one incident playbook.</p>
+
+  <h2 id="references">Sources</h2>
+  <ul>
+    <li><a href="https://karpenter.sh/docs/tasks/managing-amis/">Managing AMIs</a>: pinning, @latest and staged rollouts</li>
+    <li><a href="https://karpenter.sh/docs/faq/">FAQ</a>: upgrading an EKS cluster with Karpenter</li>
+    <li><a href="https://karpenter.sh/docs/upgrading/compatibility/">Compatibility</a>: the Kubernetes matrix and the LTS support policy</li>
+    <li><a href="https://karpenter.sh/docs/upgrading/upgrade-guide/">Upgrade guide</a>: CRD upgrades and per-version notes</li>
+    <li><a href="https://karpenter.sh/docs/getting-started/getting-started-with-karpenter/">Getting started</a>: controller placement, IRSA and the CloudFormation template</li>
+    <li><a href="https://karpenter.sh/docs/reference/metrics/">Metrics reference</a> and <a href="https://karpenter.sh/docs/reference/threat-model/">threat model</a></li>
+    <li><a href="https://karpenter.sh/docs/concepts/scheduling/#zonal-shift">Scheduling: Zonal Shift</a> and <a href="https://karpenter.sh/docs/tasks/monitoring-ec2-api-usage/">monitoring EC2 API usage</a></li>
+  </ul>
+
+  <section id="quiz"></section>
+</main>
+<script type="application/json" id="quiz-data">
+[
+ {"q":"Why does Karpenter recommend pinned AMI versions in production?","options":["@latest is slower to resolve","A new image drifts every node, so an untested image would roll across production by itself","Pinned images are cheaper","@latest is not supported on AL2023"],"answer":1,"why":"Pinning turns an image change into a reviewed change you can promote and pause."},
+ {"q":"How do nodes get upgraded after an EKS control-plane upgrade?","options":["You must recreate every NodePool","The alias resolves to AMIs for the new version, nodes drift, and Karpenter replaces them","Karpenter upgrades kubelet in place","They are never upgraded until they expire"],"answer":1,"why":"Drift carries the upgrade, replacement first, at the pace your budgets and PDBs allow."},
+ {"q":"Where should the Karpenter controller run?","options":["On the largest Karpenter node","On capacity Karpenter does not manage, such as a managed node group or Fargate","On the control plane","Anywhere; it does not matter"],"answer":1,"why":"Otherwise Karpenter can remove its own node and leave nothing able to provision a replacement."},
+ {"q":"Why use the separate karpenter-crd chart?","options":["It is smaller","Helm never upgrades CRDs from a chart's crds folder, so CRDs would fall behind the controller","It enables spot","It is required for LTS"],"answer":1,"why":"CRDs are coupled to the controller version and must be upgraded together."},
+ {"q":"Which metric best shows Pods waiting on Karpenter?","options":["karpenter_build_info","karpenter_scheduler_unschedulable_pods_count","karpenter_nodes_allocatable","karpenter_cloudprovider_instance_type_cpu_cores"],"answer":1,"why":"Unschedulable Pods that persist are the user-visible symptom of a provisioning problem."}
+]
+</script>
+<script src="lessons.js"></script>
+<script src="../../course.js"></script>
+</body>
+</html>

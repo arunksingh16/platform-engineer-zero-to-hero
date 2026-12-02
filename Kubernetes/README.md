@@ -53,6 +53,14 @@ Vendor-neutral, with its own references section at the end of lesson 5.
 layers, Ingress controllers, Gateway API, Kong and API gateways, and Istio with
 its alternatives. References at the end of lesson 5.
 
+`karpenter/` — **Karpenter in production**, eight lessons that go deep on
+lesson 7: the provisioning loop and batching, NodePools and NodeClasses,
+instance selection and spot, consolidation, drift/expiry/interruption and
+disruption budgets, day-two operations, a fifteen-item pitfalls playbook and a
+reference platform design (including EKS Auto Mode and AKS node
+auto-provisioning). Written against Karpenter v1.15; AWS-only fields are
+labelled. Each lesson ends with its sources.
+
 ## Kubernetes platforms
 
 OpenShift, AKS and the EKS roadmap are grouped as peers under **Kubernetes

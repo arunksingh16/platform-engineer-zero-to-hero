@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>7. Production pitfalls and the incident playbook · Karpenter in production</title>
+<meta name="description" content="Karpenter failure modes seen in real fleets: startup taint loops, missing requests, topology spread, zonal volumes, IP exhaustion, stuck drains, fleet-wide drift, runaway provisioning, spot droughts and more, with symptoms, causes, fixes and a triage runbook.">
+<link rel="stylesheet" href="../../style.css">
+</head>
+<body data-lesson="7">
+<main>
+  <span class="tag">Lesson 7</span>
+  <h1>Production pitfalls and the incident playbook</h1>
+  <p class="lead">Karpenter rarely fails on its own. It fails because it did exactly what it was told, quickly, across the whole fleet. Almost every incident below is a configuration that was harmless with static node groups and became expensive once nodes started coming and going by themselves.</p>
+
+  <div class="goal">
+    <h3>By the end you can…</h3>
+    Recognise fifteen common Karpenter failure modes from their symptoms, name the cause and the fix for each, and run a first-ten-minutes triage on a "Pods stuck Pending" or "nodes won't go away" page.
+  </div>
+
+  <h2>The first ten minutes</h2>
+  <p>Whatever the page says, the same five commands narrow it down:</p>
+  <pre><code># 1. What does the Pod say? Look for FailedScheduling and Nominated events.
+kubectl describe pod &lt;pod&gt; | sed -n '/Events/,$p'
+
+# 2. Is there a NodeClaim for it, and how far did it get?
+kubectl get nodeclaims -o wide
+kubectl describe nodeclaim &lt;name&gt;          # Launched / Registered / Initialized
+
+# 3. Are the NodePools and NodeClasses ready, and near their limits?
+kubectl get nodepools
+kubectl describe nodepool &lt;name&gt;           # conditions, status.resources
+
+# 4. Why is a node not going away?
+kubectl describe node &lt;node&gt; | grep -E 'Unconsolidatable|DisruptionBlocked|disrupted'
+
+# 5. What did the controller decide? (namespace where Karpenter runs)
+kubectl logs -n kube-system -l app.kubernetes.io/name=karpenter --since=30m</code></pre>
+
+  <h2>Lab: triage by symptom</h2>
+  <div class="widget">
+    <h3>Pick the symptom you are seeing</h3>
+    <div class="row">
+      <label for="symptom">Symptom</label>
+      <select id="symptom"></select>
+    </div>
+    <div id="triage" aria-live="polite"></div>
+  </div>
+
+  <h2>The fifteen</h2>
+  <table>
+    <tr><th>#</th><th>Symptom</th><th>Cause</th><th>Fix</th></tr>
+    <tr><td>1</td><td>New nodes launch, stay empty, and are removed; sometimes in a loop</td><td>An agent adds a taint at boot that Karpenter does not know is temporary</td><td>Declare it in <code>startupTaints</code></td></tr>
+    <tr><td>2</td><td>Nodes packed too tightly; OOM kills and evictions after scale-up</td><td>Pods without requests look free to the simulation</td><td>Require requests (LimitRange defaults, admission policy)</td></tr>
+    <tr><td>3</td><td>All replicas end up in one zone despite a spread</td><td>A preferred spread, or no <code>minDomains</code>: the first ready node takes everything</td><td><code>whenUnsatisfiable: DoNotSchedule</code> with <code>minDomains</code></td></tr>
+    <tr><td>4</td><td>A StatefulSet Pod is Pending forever after a reschedule</td><td>Its volume lives in one zone, and that zone has no allowed offering left (spot only, NodePool zone list, subnet missing)</td><td>Let that pool fall back to on-demand; cover every zone with subnets; use <code>WaitForFirstConsumer</code></td></tr>
+    <tr><td>5</td><td>Pods stuck in <code>ContainerCreating</code> with an IP assignment error (AWS VPC CNI)</td><td><code>maxPods</code> above the instance's IP limit, or the subnet is out of addresses</td><td>Prefix delegation, larger or separate Pod subnets, sane <code>maxPods</code>, <code>RESERVED_ENIS</code> for custom networking</td></tr>
+    <tr><td>6</td><td>A node has been draining for days</td><td>A PDB that allows 0 disruptions, or a <code>do-not-disrupt</code> Pod, with no <code>terminationGracePeriod</code></td><td>Fix the PDB; set <code>terminationGracePeriod</code> on every NodePool</td></tr>
+    <tr><td>7</td><td>Every node in the cluster is being replaced and nobody deployed anything</td><td>An <code>@latest</code> alias picked up a new AMI, or a NodeClass selector changed</td><td>Pin AMIs in production; small <code>Drifted</code> budget; pause with <code>nodes: "0"</code></td></tr>
+    <tr><td>8</td><td>Node count and the bill climb without stopping</td><td>A crash-looping or never-ready workload keeps an HPA or a Job creating Pods; no NodePool limit</td><td><code>spec.limits</code> on every NodePool; HPA <code>maxReplicas</code>; alert on usage near the limit</td></tr>
+    <tr><td>9</td><td>Pending Pods and insufficient capacity errors during a regional spot shortage</td><td>The NodePool allows few instance types, spot only</td><td>Diversify types and categories; <code>minValues</code>; allow on-demand as fallback for critical pools</td></tr>
+    <tr><td>10</td><td>All provisioning stopped after a quiet night</td><td>The Karpenter controller ran on a Karpenter node that was consolidated or expired</td><td>Run the controller on a managed node group or Fargate</td></tr>
+    <tr><td>11</td><td>Nodes cordoned and drained twice; odd interactions on spot events</td><td>AWS Node Termination Handler running alongside Karpenter interruption handling</td><td>Remove the Node Termination Handler and use the interruption queue</td></tr>
+    <tr><td>12</td><td>A new DaemonSet's Pods are Pending on existing nodes and Karpenter does nothing</td><td>Karpenter will not buy a node that would only run a DaemonSet Pod</td><td>Give DaemonSets a high <code>PriorityClass</code> with preemption, so they displace ordinary Pods, which then get new capacity</td></tr>
+    <tr><td>13</td><td>Constant node churn and restarts, little saving</td><td><code>consolidateAfter: 0s</code> with workloads that scale up and down every few minutes</td><td>Raise <code>consolidateAfter</code>; consider <code>Balanced</code>; schedule an <code>Underutilized</code> freeze</td></tr>
+    <tr><td>14</td><td>Pods land on an unexpected or expensive pool</td><td>Several NodePools match the Pod; weight or batching chose another</td><td>Make NodePools mutually exclusive with taints or required labels</td></tr>
+    <tr><td>15</td><td>NodeClaims launch, never register, and are replaced every 15 minutes</td><td>Node bootstrap: the node role is not allowed into the cluster, a security group blocks the API server, or user data is broken</td><td>Check the access entry, security groups and the <code>NodeRegistrationHealthy</code> condition</td></tr>
+  </table>
+
+  <div class="callout">
+    <h3>Teacher's note</h3>
+    <p>Look at the pattern in the "Fix" column. Very few fixes are "change Karpenter". Most are "describe your workload honestly": real requests, real disruption tolerance, real zone needs, real startup behaviour. Karpenter is an optimiser, and an optimiser fed wrong inputs produces confident, fast, wrong answers.</p>
+  </div>
+
+  <h2>Three that deserve a closer look</h2>
+  <h3>The zonal volume trap (4)</h3>
+  <p>Karpenter reads the Pod's PVC, follows it to the StorageClass and, if a PersistentVolume already exists, adds its zone to the Pod's requirements. That is correct and also how a Pod gets stuck: the volume is in <code>eu-west-1a</code>, the Pod's NodePool is spot-only, and spot in 1a is exhausted. Nothing in another zone can help. For stateful pools, allow on-demand, make sure the NodeClass has a subnet in every zone that holds volumes, and use <code>volumeBindingMode: WaitForFirstConsumer</code> so new volumes are created where the node actually lands. On AWS the EBS CSI driver uses the <code>topology.ebs.csi.aws.com/zone</code> key, which Karpenter maps to the standard zone label for you.</p>
+
+  <h3>The spread that does not spread (3)</h3>
+  <p>Karpenter launches one node per zone to satisfy the spread. They become ready seconds apart. kube-scheduler cannot see nodes that are still booting, so it puts every Pod it can on the first ready node. With a preferred constraint, or without <code>minDomains</code>, that is legal. The other nodes are then empty and get consolidated. The FAQ's fix is <code>minDomains</code>, which makes the scheduler treat missing zones as having zero Pods:</p>
+  <pre><code>topologySpreadConstraints:
+- maxSkew: 1
+  topologyKey: topology.kubernetes.io/zone
+  whenUnsatisfiable: DoNotSchedule
+  minDomains: 3
+  labelSelector: {matchLabels: {app: checkout}}</code></pre>
+
+  <h3>The drain that never finishes (6)</h3>
+  <p>A node is expired or deleted, so it is draining. One Pod has a PDB with <code>maxUnavailable: 0</code>, or <code>karpenter.sh/do-not-disrupt: "true"</code>. Eviction is refused forever. Meanwhile the node is tainted, so it runs nothing new, but it is still billed. Without <code>terminationGracePeriod</code> there is no deadline. Set one on every NodePool, then find PDBs that allow no disruption at all; in most organisations they were copied from a template and nobody remembers why.</p>
+
+  <div class="callout">
+    <h3>Engineer's note</h3>
+    <p>Most of these are cheaper to prevent with admission policy than to debug. Platform teams commonly enforce: every container has CPU and memory requests; PDBs must allow at least one disruption unless an exception label is present; <code>do-not-disrupt</code> must use a duration, not <code>"true"</code>, outside an allow-listed namespace; only the platform can create NodePools; workloads may only select NodePools through an approved label. The <a href="../production/04-policy-and-tenancy.html">policy and tenancy module</a> of the production handbook covers the tools.</p>
+  </div>
+
+  <div class="hand">
+    <h3>✍️ Do it by hand</h3>
+    <p>For each report, give the most likely number from the table and your first command.</p>
+    <ol>
+      <li>"Since Tuesday, a node in <code>batch</code> shows <code>SchedulingDisabled</code> and costs money, but nothing new runs on it."</li>
+      <li>"Our Kafka broker-2 Pod has been Pending for 40 minutes after its node was reclaimed. Other Pods are fine."</li>
+      <li>"We installed Falco and now each scale-up creates twice as many nodes as before."</li>
+      <li>"After an AMI change in staging, which we never promoted, production nodes are rolling."</li>
+    </ol>
+    <details><summary>Show answer</summary>
+      <p>1) Number 6, a stuck drain. <code>kubectl describe node</code> and look at which Pods remain and what blocks their eviction, then check the NodePool's <code>terminationGracePeriod</code>.</p>
+      <p>2) Number 4, the zonal volume trap (spot reclaimed, volume pinned to that zone). <code>kubectl describe pod</code> for the zone requirement, then check whether the NodePool allows on-demand in that zone.</p>
+      <p>3) Number 1, an unknown startup taint. <code>kubectl describe node</code> on a new node to read the taint, then add it to <code>startupTaints</code>.</p>
+      <p>4) Number 7. Production is probably on <code>@latest</code> or shares an EC2NodeClass or AMI tag with staging. <code>kubectl get nodeclaims</code> and <code>kubectl describe</code> one to confirm <code>Drifted</code>, then set a <code>Drifted</code> budget of <code>"0"</code> while you fix the selector.</p>
+    </details>
+  </div>
+
+  <h2>Where this goes next</h2>
+  <p>Lesson 8 steps back from incidents to design: how to lay out NodePools for a whole organisation, and how the same model looks on EKS Auto Mode, AKS and other providers.</p>
+
+  <h2 id="references">Sources</h2>
+  <ul>
+    <li><a href="https://karpenter.sh/docs/troubleshooting/">Troubleshooting</a>: requests, IP allocation, topology spread, nodes not deprovisioned</li>
+    <li><a href="https://karpenter.sh/docs/faq/">FAQ</a>: startup taints, DaemonSets, minDomains, Node Termination Handler</li>
+    <li><a href="https://karpenter.sh/docs/concepts/scheduling/#persistent-volume-topology">Scheduling: persistent volume topology</a></li>
+    <li><a href="https://karpenter.sh/docs/concepts/disruption/">Disruption</a>: terminationGracePeriod, PDBs and do-not-disrupt</li>
+    <li><a href="https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/">Kubernetes: topology spread constraints and minDomains</a></li>
+  </ul>
+
+  <section id="quiz"></section>
+</main>
+<script type="application/json" id="quiz-data">
+[
+ {"q":"Each scale-up creates extra empty nodes that are removed later, after installing a new node agent. Most likely fix?","options":["Raise the batch idle duration","Add the agent's taint to startupTaints","Disable consolidation","Use larger instances"],"answer":1,"why":"An unknown boot-time taint makes Karpenter think the new node cannot take the Pod, so it buys another."},
+ {"q":"A StatefulSet Pod is Pending after its spot node was reclaimed; other Pods are fine. Most likely cause?","options":["The scheduler is down","Its volume is pinned to a zone where no allowed offering is currently available","The NodePool weight is too low","The batch window is too short"],"answer":1,"why":"Karpenter correctly constrains the Pod to the volume's zone; if spot is exhausted there and on-demand is not allowed, nothing can be launched."},
+ {"q":"What stops a runaway workload from provisioning machines without end?","options":["consolidateAfter","NodePool limits (and HPA maxReplicas)","Disruption budgets","Startup taints"],"answer":1,"why":"Limits are the guard rail on provisioning. Budgets only limit disruption."},
+ {"q":"A new DaemonSet cannot fit on existing nodes and Karpenter does not add capacity. Why?","options":["Karpenter ignores DaemonSets entirely","A node bought only for a DaemonSet Pod would add cost and run nothing else, so Karpenter does not do it","DaemonSets need weight","It is a bug"],"answer":1,"why":"Use a high PriorityClass with preemption so DaemonSet Pods displace ordinary Pods, which then trigger normal provisioning."},
+ {"q":"Replicas pile into one zone despite a zonal spread. What fixes it?","options":["A preferred spread","A required spread (DoNotSchedule) with minDomains","More NodePools","Disabling Karpenter"],"answer":1,"why":"minDomains makes kube-scheduler count missing zones as empty, so it will not stack Pods onto the first node that becomes ready."}
+]
+</script>
+<script src="lessons.js"></script>
+<script src="../../course.js"></script>
+<script>
+(function(){
+  const $=id=>document.getElementById(id);
+  const T=[
+    {s:"Pods Pending, no NodeClaim created",steps:["Read the Pod's events: Karpenter says when no NodePool or instance type is compatible.","Check NodePool READY and conditions; a NodeClass that is not ready removes the pool from consideration.","Compare the NodePool's status.resources with spec.limits.","Look for requests bigger than any allowed instance type, or a nodeSelector for a label no pool sets."],likely:"Constraints with no overlap, a NodePool at its limit, or a NodeClass not ready (lessons 2 and 7, numbers 8 and 14)."},
+    {s:"NodeClaim exists but is not Launched",steps:["kubectl describe nodeclaim for the launch error.","Insufficient capacity: widen instance types or allow on-demand.","Quota, permission or subnet errors: check the controller's IAM and the account's service quotas."],likely:"Spot drought on a narrow NodePool (number 9) or missing permissions."},
+    {s:"NodeClaim Launched but never Registered",steps:["Check the node role is allowed into the cluster (access entry).","Check the security groups allow the kubelet to reach the API server.","Read the instance's console output for bootstrap or user-data errors.","Look at the NodePool's NodeRegistrationHealthy condition."],likely:"Node bootstrap failure (number 15). Karpenter replaces it every 15 minutes until fixed."},
+    {s:"Node Registered but not Initialized",steps:["kubectl describe node: which taints remain?","Is the CNI or a device plugin running on it?","Do requested extended resources (GPUs) appear in allocatable?"],likely:"A startup taint nobody removes, a CNI that never gets ready, or a missing device plugin."},
+    {s:"Pods stuck in ContainerCreating",steps:["Read the Pod events for IP assignment errors.","Compare maxPods with the instance type's IP limit.","Check free IPs in the selected subnets."],likely:"IP exhaustion or maxPods too high (number 5)."},
+    {s:"A node will not go away",steps:["kubectl describe node for Unconsolidatable or DisruptionBlocked events.","Find PDBs with zero allowed disruptions and do-not-disrupt Pods.","Check consolidationPolicy, consolidateAfter and any nodes: \"0\" budget."],likely:"A blocking PDB or do-not-disrupt Pod (numbers 6 and 13), or a budget doing its job."},
+    {s:"Nodes are being replaced unexpectedly",steps:["kubectl get nodeclaims and describe one: is it Drifted, Expired or being consolidated?","Check recent Git changes to NodePools and NodeClasses.","Check whether the AMI selector uses @latest."],likely:"Drift from a new AMI or a config change (number 7). Pause with a Drifted budget of \"0\"."},
+  ];
+  const sel=$("symptom");
+  T.forEach((t,i)=>{ const o=document.createElement("option"); o.value=i; o.textContent=t.s; sel.appendChild(o); });
+  function show(){
+    const t=T[+sel.value];
+    $("triage").innerHTML="<ol>"+t.steps.map(x=>"<li>"+x+"</li>").join("")+"</ol><p><strong>Most likely:</strong> "+t.likely+"</p>";
+  }
+  sel.addEventListener("change",show);
+  show();
+})();
+</script>
+</body>
+</html>
