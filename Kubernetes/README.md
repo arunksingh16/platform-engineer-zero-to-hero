@@ -53,13 +53,17 @@ Vendor-neutral, with its own references section at the end of lesson 5.
 layers, Ingress controllers, Gateway API, Kong and API gateways, and Istio with
 its alternatives. References at the end of lesson 5.
 
-`karpenter/` — **Karpenter in production**, eight lessons that go deep on
-lesson 7: the provisioning loop and batching, NodePools and NodeClasses,
+`karpenter/` — **Karpenter in production**, nine lessons that go deep on
+lesson 7, following one small service (`hello-api`) through the whole course.
+Each lesson starts simple (mental model, then the example built in stages A, B,
+C) and then dives deep. Topics: the provisioning loop and batching, NodePools and NodeClasses,
 instance selection and spot, consolidation, drift/expiry/interruption and
 disruption budgets, day-two operations, a fifteen-item pitfalls playbook and a
 reference platform design (including EKS Auto Mode and AKS node
-auto-provisioning). Written against Karpenter v1.15; AWS-only fields are
-labelled. Each lesson ends with its sources.
+auto-provisioning), plus a quick-reference lesson with a lab sequence,
+troubleshooting checklist and glossary. Written against Karpenter v1.15;
+AWS-only fields are labelled. Each lesson ends with its official references.
+The lesson shape is documented in [LESSON-STYLE.md](LESSON-STYLE.md).
 
 ## Kubernetes platforms
 

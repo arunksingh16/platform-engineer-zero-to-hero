@@ -9,17 +9,48 @@
 </head>
 <body data-page="index">
 <main>
-  <span class="tag">8 lessons, about 30 minutes each</span>
+  <span class="tag">9 lessons, about 30 minutes each</span>
   <h1>Karpenter in production</h1>
   <p class="lead">Lesson 7 of the Kubernetes course explained what Karpenter is for: notice Pending Pods, buy a machine shaped like them, and take it away when it is no longer needed. This sub-course is what you need to run it for real: how it decides, how you constrain it, how it saves money by moving your workloads around, and the ways that goes wrong at 3 a.m.</p>
+
+  <h2>The mental model</h2>
+  <p>You already know that kube-scheduler places Pods on nodes with room. Karpenter adds one job: <strong>when no node has room, buy one shaped like the waiting Pods; when nodes are no longer needed, give them back.</strong></p>
+  <table>
+    <tr><th>Piece</th><th>Question it answers</th></tr>
+    <tr><td>Pod requests and constraints</td><td>What does this workload need?</td></tr>
+    <tr><td>kube-scheduler</td><td>Does it fit on a node that already exists?</td></tr>
+    <tr><td>Karpenter</td><td>If not, what machine should we buy? Which machines can we give back?</td></tr>
+    <tr><td>NodePool</td><td>Which machines may be bought, and how may they be taken away?</td></tr>
+    <tr><td>EC2NodeClass (AWS)</td><td>How is one machine built?</td></tr>
+    <tr><td>NodeClaim</td><td>What did Karpenter buy, and how far has it got?</td></tr>
+  </table>
+  <p>Karpenter does not schedule Pods. kube-scheduler still does that. Karpenter makes sure there is somewhere to schedule them.</p>
+
+  <h2>One small service, all the way through</h2>
+  <p>Every lesson follows the same tiny service, <code>hello-api</code>, on a small EKS cluster. Each lesson adds one stage to its story, then goes deep on the mechanism behind it:</p>
+  <table>
+    <tr><th>Lesson</th><th>What happens to <code>hello-api</code></th></tr>
+    <tr><td>1</td><td>Gets its first node, then scales to 20 replicas</td></tr>
+    <tr><td>2</td><td>Gets a NodePool of its own design, asks for arm64, and shares the cluster with a second team</td></tr>
+    <tr><td>3</td><td>Moves to spot</td></tr>
+    <tr><td>4</td><td>Scales down at night, and a bad PDB freezes its nodes</td></tr>
+    <tr><td>5</td><td>Receives a new node image, one node at a time</td></tr>
+    <tr><td>6</td><td>Runs in test and production, with images promoted by pull request</td></tr>
+    <tr><td>7</td><td>Has a bad week: three incidents, three fixes</td></tr>
+    <tr><td>8</td><td>Becomes one tenant of a shared platform</td></tr>
+    <tr><td>9</td><td>Quick reference: lab sequence, troubleshooting checklist, glossary</td></tr>
+  </table>
 
   <div class="goal">
     <h3>How each lesson works</h3>
     <ol>
-      <li><strong>Idea</strong> in plain words, with the problem before the YAML.</li>
+      <li><strong>Part 1, start simple</strong>: the mental model in a few lines, then <code>hello-api</code> built up in stages A, B and C, each with a short "what happens" walkthrough.</li>
+      <li><strong>Part 2, dive deep</strong>: the mechanism in full, with comparison tables and the details that matter in production.</li>
       <li><strong>Lab</strong>: a small simulation you can poke, where the lesson has a mechanism worth watching.</li>
       <li><strong>Teacher's note and engineer's note</strong>: the intuition, then what it looks like in a real fleet.</li>
+      <li><strong>Troubleshooting checklist</strong>: symptom, then what to check.</li>
       <li><strong>Do it by hand</strong>: a short exercise with a hidden answer.</li>
+      <li><strong>Words from this lesson</strong> and <strong>official references</strong>.</li>
       <li><strong>Quiz</strong>: pass it to complete the lesson.</li>
     </ol>
   </div>
@@ -29,7 +60,7 @@
 
   <div class="callout">
     <h3>Before you start</h3>
-    <p>This is a side course of the <a href="../index.html">Kubernetes course</a>. It assumes <a href="../03-requests-and-limits.html">requests and limits</a>, <a href="../04-scheduling.html">scheduling and Pending Pods</a> and <a href="../07-node-autoscaling.html">node autoscaling</a>. Lessons 1 to 5 are the mechanism. Lessons 6 to 8 are operations, failure modes and platform design.</p>
+    <p>This is a side course of the <a href="../index.html">Kubernetes course</a>. It assumes <a href="../03-requests-and-limits.html">requests and limits</a>, <a href="../04-scheduling.html">scheduling and Pending Pods</a> and <a href="../07-node-autoscaling.html">node autoscaling</a>. Lessons 1 to 5 are the mechanism. Lessons 6 to 8 are operations, failure modes and platform design. Lesson 9 is the whole course on one page, including a hands-on lab sequence for a throwaway cluster.</p>
   </div>
 
   <div class="callout">

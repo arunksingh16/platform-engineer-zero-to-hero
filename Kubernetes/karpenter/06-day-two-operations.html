@@ -18,6 +18,53 @@
     Roll a new AMI through environments at a pace you control, explain how a control-plane upgrade rolls nodes, place and secure the controller, upgrade Karpenter and its CRDs safely, and name the metrics and alerts that tell you it is healthy.
   </div>
 
+  <span class="eyebrow">Part 1 · Start simple</span>
+  <h2>The mental model</h2>
+  <p>Every line of Karpenter configuration describes every node it owns. Change a line and, through drift, the change rolls across the fleet by itself. So operating Karpenter is mostly <strong>treating config changes like application releases</strong>:</p>
+  <ol>
+    <li>Make the change in a test cluster first and let it soak.</li>
+    <li>Promote it to production with a reviewed pull request.</li>
+    <li>Let it roll at a pace you chose (budgets from lesson 5).</li>
+    <li>Watch a dashboard while it happens, and know the one-line change that pauses it.</li>
+  </ol>
+
+  <h2>Our example: <code>hello-api</code> in two clusters</h2>
+  <p><code>hello-api</code> now runs in two EKS clusters: <code>demo-test</code> and <code>demo-prod</code>. Both have the same NodePools. The only difference is how they pick a node image.</p>
+
+  <h3>Stage A: test follows the newest image, production pins one</h3>
+  <table>
+    <tr><th></th><th><code>demo-test</code></th><th><code>demo-prod</code></th></tr>
+    <tr><td><code>amiSelectorTerms</code></td><td><code>alias: al2023@latest</code></td><td><code>alias: al2023@v20261115</code></td></tr>
+    <tr><td>When a new AMI is released</td><td>Nodes drift onto it automatically</td><td>Nothing happens</td></tr>
+    <tr><td><code>Drifted</code> budget</td><td><code>"20%"</code>, roll quickly</td><td><code>"1"</code>, roll slowly</td></tr>
+    <tr><td>Purpose</td><td>Find a bad image before customers do</td><td>Only run images that soaked in test</td></tr>
+  </table>
+
+  <h3>Stage B: promote a tested image</h3>
+  <p>The new image has run in <code>demo-test</code> for a week with no problems. Promotion is a one-line pull request to the production EC2NodeClass:</p>
+  <pre><code>   amiSelectorTerms:
+-    - alias: "al2023@v20261115"
++    - alias: "al2023@v20261129"</code></pre>
+  <p><strong>What happens:</strong></p>
+  <ol>
+    <li>The pull request is reviewed and merged. Argo CD or Flux applies the changed EC2NodeClass to <code>demo-prod</code>.</li>
+    <li>Every node built from the old image is now drifted.</li>
+    <li>The <code>Drifted</code> budget of 1 lets Karpenter replace one node at a time, replacement first, while <code>hello-api</code>'s PDB keeps at least all-but-one replica serving.</li>
+    <li>If something looks wrong, set the <code>Drifted</code> budget to <code>"0"</code> (or revert the pull request) and the rollout stops.</li>
+  </ol>
+
+  <h3>Stage C: a small dashboard for the pool</h3>
+  <p>Three questions tell you whether <code>hello-api</code>'s pool is healthy. Each maps to one Karpenter metric:</p>
+  <table>
+    <tr><th>Question</th><th>Metric</th></tr>
+    <tr><td>Are any Pods waiting for Karpenter?</td><td><code>karpenter_scheduler_unschedulable_pods_count</code></td></tr>
+    <tr><td>Is the cloud refusing launches?</td><td><code>karpenter_cloudprovider_errors_total</code></td></tr>
+    <tr><td>Is the pool close to its limit?</td><td><code>karpenter_nodepools_usage</code> against <code>karpenter_nodepools_limit</code></td></tr>
+  </table>
+  <p>Part 2 goes deeper on each piece: image pinning, control-plane upgrades, where the controller runs, IAM, upgrading Karpenter, and the full metrics table.</p>
+
+  <span class="eyebrow">Part 2 · Dive deep</span>
+
   <h2>Node images: pin in production</h2>
   <p>Lesson 5 showed that a new AMI matched by <code>amiSelectorTerms</code> drifts every node. That makes the AMI selector the most powerful line in your configuration. Karpenter's own guidance is blunt: it <q>heavily recommends against</q> <code>@latest</code> in production, <q>unless you are doing this in a pre-production environment or are willing to accept the risk that a faulty AMI may cause downtime</q>.</p>
   <p>A staged rollout that works:</p>
@@ -82,6 +129,16 @@
     <p>AWS also offers Zonal Shift integration (opt-in since v1.12): when an Application Recovery Controller zonal shift is active for the cluster, Karpenter stops launching nodes in the impaired zone. If your workloads spread across zones and you already use zonal shift for load balancers, enable it so new capacity does not keep landing in the zone you are draining traffic away from. Separately, large fleets should watch EC2 API usage: Karpenter's docs include a task on monitoring it, because many controllers in one account share the same API rate limits.</p>
   </div>
 
+  <h2>Troubleshooting checklist</h2>
+  <ul>
+    <li><strong>A control-plane upgrade left nodes on the old kubelet:</strong> production pins an AMI that predates the new Kubernetes version. Promote a pin that supports it.</li>
+    <li><strong>Karpenter fails after a Helm upgrade:</strong> the CRDs were not upgraded. Use the <code>karpenter-crd</code> chart and apply it first.</li>
+    <li><strong>New nodes launch but never register:</strong> the node role is not allowed into the cluster (access entry or <code>aws-auth</code>).</li>
+    <li><strong>All provisioning stopped:</strong> is the controller running, and is it on nodes Karpenter does not manage? Check <code>karpenter_cluster_state_synced</code>.</li>
+    <li><strong>GitOps shows the NodePool permanently out of sync:</strong> quantities written as numbers. Write limits as strings.</li>
+    <li><strong>An unexpected wave of node replacements after upgrading Karpenter:</strong> read that version's upgrade guide; some releases add fields to the drift hash.</li>
+  </ul>
+
   <div class="hand">
     <h3>✍️ Do it by hand</h3>
     <ol>
@@ -98,10 +155,21 @@
     </details>
   </div>
 
+  <h2>Words from this lesson</h2>
+  <table>
+    <tr><th>Term</th><th>Meaning</th></tr>
+    <tr><td>AMI alias</td><td>A name such as <code>al2023@latest</code> or <code>al2023@v20261115</code> that Karpenter resolves to an EKS-optimised image for your Kubernetes version.</td></tr>
+    <tr><td>Pinning</td><td>Using a fixed version instead of <code>@latest</code>, so images change only when you promote them.</td></tr>
+    <tr><td><code>karpenter-crd</code> chart</td><td>The separate Helm chart that upgrades Karpenter's CRDs, which Helm does not upgrade from the main chart.</td></tr>
+    <tr><td>LTS release</td><td>A Karpenter minor version supported for twelve months instead of until the next minor.</td></tr>
+    <tr><td>Leader election</td><td>Two controller replicas run; only the leader acts and the other takes over if it fails.</td></tr>
+    <tr><td>IRSA</td><td>IAM Roles for Service Accounts: how the controller gets its AWS permissions.</td></tr>
+  </table>
+
   <h2>Where this goes next</h2>
   <p>Lesson 7 collects the failure modes from the whole course, and a few more, into one incident playbook.</p>
 
-  <h2 id="references">Sources</h2>
+  <h2 id="references">Official references</h2>
   <ul>
     <li><a href="https://karpenter.sh/docs/tasks/managing-amis/">Managing AMIs</a>: pinning, @latest and staged rollouts</li>
     <li><a href="https://karpenter.sh/docs/faq/">FAQ</a>: upgrading an EKS cluster with Karpenter</li>
@@ -120,7 +188,8 @@
  {"q":"How do nodes get upgraded after an EKS control-plane upgrade?","options":["You must recreate every NodePool","The alias resolves to AMIs for the new version, nodes drift, and Karpenter replaces them","Karpenter upgrades kubelet in place","They are never upgraded until they expire"],"answer":1,"why":"Drift carries the upgrade, replacement first, at the pace your budgets and PDBs allow."},
  {"q":"Where should the Karpenter controller run?","options":["On the largest Karpenter node","On capacity Karpenter does not manage, such as a managed node group or Fargate","On the control plane","Anywhere; it does not matter"],"answer":1,"why":"Otherwise Karpenter can remove its own node and leave nothing able to provision a replacement."},
  {"q":"Why use the separate karpenter-crd chart?","options":["It is smaller","Helm never upgrades CRDs from a chart's crds folder, so CRDs would fall behind the controller","It enables spot","It is required for LTS"],"answer":1,"why":"CRDs are coupled to the controller version and must be upgraded together."},
- {"q":"Which metric best shows Pods waiting on Karpenter?","options":["karpenter_build_info","karpenter_scheduler_unschedulable_pods_count","karpenter_nodes_allocatable","karpenter_cloudprovider_instance_type_cpu_cores"],"answer":1,"why":"Unschedulable Pods that persist are the user-visible symptom of a provisioning problem."}
+ {"q":"Which metric best shows Pods waiting on Karpenter?","options":["karpenter_build_info","karpenter_scheduler_unschedulable_pods_count","karpenter_nodes_allocatable","karpenter_cloudprovider_instance_type_cpu_cores"],"answer":1,"why":"Unschedulable Pods that persist are the user-visible symptom of a provisioning problem."},
+ {"q": "Production pins alias al2023@v20261115. How does a new image reach production's nodes?", "options": ["Automatically, when AWS publishes it", "Through a reviewed change to the pin, after which the nodes drift and are replaced at the budget's pace", "Only by deleting nodes by hand", "By upgrading Karpenter"], "answer": 1, "why": "A pinned alias never moves on its own. Changing the pin makes the nodes drift, and drift replaces them gracefully within the Drifted budget."}
 ]
 </script>
 <script src="lessons.js"></script>

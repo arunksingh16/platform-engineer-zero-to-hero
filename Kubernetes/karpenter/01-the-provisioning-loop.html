@@ -18,6 +18,111 @@
     Describe the six steps from an unschedulable Pod to an initialised node, explain why Karpenter batches Pods and what the batch window trades off, read a NodeClaim's conditions, and say which step a stuck Pod is waiting on.
   </div>
 
+  <span class="eyebrow">Part 1 · Start simple</span>
+  <h2>The mental model</h2>
+  <p>You already know that a Pod asks for CPU and memory, and that kube-scheduler places it on a node with room. Karpenter adds one thing: <strong>when no node has room, it buys one shaped like the Pods that are waiting, and later it takes away nodes nobody needs.</strong></p>
+  <ol>
+    <li>You create or scale a workload. Its Pods carry <em>requests</em> (how much CPU and memory) and <em>constraints</em> (which zone, which architecture, which taints they tolerate).</li>
+    <li>kube-scheduler tries every existing node. If one fits, the story ends there and Karpenter does nothing.</li>
+    <li>If none fits, the Pod is marked <code>Unschedulable</code> and stays <code>Pending</code>.</li>
+    <li>Karpenter notices, works out which machine would fit the waiting Pods, and asks the cloud for it.</li>
+    <li>The machine boots and joins the cluster as a node. kube-scheduler places the Pods on it.</li>
+    <li>Later, when Pods go away, Karpenter removes or shrinks nodes that are no longer worth their price.</li>
+  </ol>
+  <p>Six pieces take part, and each answers one question:</p>
+  <table>
+    <tr><th>Piece</th><th>Question it answers</th></tr>
+    <tr><td>Pod requests and constraints</td><td>What does this workload need?</td></tr>
+    <tr><td>kube-scheduler</td><td>Does it fit on a node that already exists?</td></tr>
+    <tr><td>Karpenter</td><td>If not, what machine should we buy? And which machines can we give back?</td></tr>
+    <tr><td>NodePool</td><td>Which machines is Karpenter allowed to buy, and when may it take them away?</td></tr>
+    <tr><td>EC2NodeClass (AWS)</td><td>How is one machine built: image, subnets, security groups, IAM role?</td></tr>
+    <tr><td>NodeClaim</td><td>What did Karpenter buy for us, and how far has it got?</td></tr>
+  </table>
+  <p>Karpenter <strong>does not schedule Pods</strong>. kube-scheduler still decides where every Pod runs. Karpenter only makes sure there is somewhere for it to run.</p>
+
+  <h2>Our example: one small service</h2>
+  <p>Every lesson in this course follows the same tiny service, <code>hello-api</code>: a small HTTP API listening on port 8080, running on a small EKS cluster called <code>demo</code> in <code>eu-west-2</code>. Each lesson adds one stage to its story. In this one, we watch it get its first nodes.</p>
+  <p>Assume the cluster from lesson 2's <em>first cluster</em> section: a small managed node group that runs Karpenter and <code>kube-system</code>, plus one NodePool called <code>default</code> that allows on-demand <code>c</code>, <code>m</code> and <code>r</code> instances. Lesson 2 shows how to build it. Here we only watch it work. To keep the story simple, the system nodes have no spare room for <code>hello-api</code>.</p>
+
+  <h3>Stage A: deploy two replicas</h3>
+  <p><code>hello-api.yaml</code>:</p>
+  <pre><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hello-api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: hello-api
+  template:
+    metadata:
+      labels:
+        app: hello-api
+    spec:
+      containers:
+        - name: hello-api
+          image: 123456789012.dkr.ecr.eu-west-2.amazonaws.com/hello-api:v1   # example image
+          ports:
+            - containerPort: 8080
+          resources:
+            requests:            # Karpenter sizes machines from these two numbers
+              cpu: 500m
+              memory: 512Mi</code></pre>
+  <p>The ECR account ID is an example, not a real image. To follow along without building anything, use <code>public.ecr.aws/eks-distro/kubernetes/pause:3.7</code>, the placeholder image Karpenter's own getting-started guide uses. Karpenter never looks inside the container; it only reads the requests.</p>
+  <pre><code>kubectl apply -f hello-api.yaml
+kubectl get pods -l app=hello-api -w          # in one terminal
+kubectl get nodeclaims -w                    # in another</code></pre>
+  <p>Illustrative output (names, instance types and timings will differ on your cluster):</p>
+  <pre><code>NAME                         READY   STATUS    AGE
+hello-api-7d9c8b6f5d-4k2xq   0/1     Pending   0s
+hello-api-7d9c8b6f5d-9mlwz   0/1     Pending   0s
+
+NAME            TYPE        CAPACITY    ZONE         NODE   READY     AGE
+default-x7k2p   c7i.large   on-demand   eu-west-2a          Unknown   3s
+default-x7k2p   c7i.large   on-demand   eu-west-2a   ip-10-0-41-17.eu-west-2.compute.internal   True   52s
+
+NAME                         READY   STATUS    AGE
+hello-api-7d9c8b6f5d-4k2xq   1/1     Running   58s
+hello-api-7d9c8b6f5d-9mlwz   1/1     Running   58s</code></pre>
+  <p><strong>What happens:</strong></p>
+  <ol>
+    <li>The Deployment creates two Pods. kube-scheduler finds no node with 500m of free CPU and marks both <code>Unschedulable</code>.</li>
+    <li>Karpenter sees two waiting Pods that together need 1 vCPU and 1 GiB, plus the per-node overhead of DaemonSets and the kubelet.</li>
+    <li>It checks them against the <code>default</code> NodePool, picks a small instance type that fits both, and creates a NodeClaim.</li>
+    <li>The NodeClaim becomes an EC2 instance. Its kubelet joins the cluster, and the node turns Ready in about a minute.</li>
+    <li>kube-scheduler retries the two Pods and binds them to the new node.</li>
+  </ol>
+
+  <h3>Stage B: scale to twenty</h3>
+  <pre><code>kubectl scale deployment hello-api --replicas 20</code></pre>
+  <p>Eighteen new Pods need 9 vCPU and 9 GiB between them. The ReplicaSet creates them over a second or two, so Karpenter sees them as <strong>one batch</strong>, not eighteen separate requests. It usually answers with one or two larger nodes rather than eighteen small ones. You will see one or two new NodeClaims appear, not eighteen.</p>
+
+  <h3>Stage C: read the story back</h3>
+  <p>Karpenter logs every step. Filter the controller log for these messages and they appear in this order:</p>
+  <pre><code>kubectl logs -n kube-system -l app.kubernetes.io/name=karpenter -c controller --since=10m \
+  | grep -E 'found provisionable|computed new nodeclaim|created nodeclaim|launched nodeclaim|registered nodeclaim|initialized nodeclaim'</code></pre>
+  <table>
+    <tr><th>Log message</th><th>Meaning for hello-api</th></tr>
+    <tr><td><code>found provisionable pod(s)</code></td><td>Karpenter has noticed the Pending replicas.</td></tr>
+    <tr><td><code>computed new nodeclaim(s) to fit pod(s)</code></td><td>It has decided how many machines, and how big.</td></tr>
+    <tr><td><code>created nodeclaim</code></td><td>It has written its request for one machine, with the list of allowed instance types.</td></tr>
+    <tr><td><code>launched nodeclaim</code></td><td>EC2 has created the instance. The log shows the type, zone and capacity type it got.</td></tr>
+    <tr><td><code>registered nodeclaim</code></td><td>The instance's kubelet has joined the cluster as a Node.</td></tr>
+    <tr><td><code>initialized nodeclaim</code></td><td>The node is Ready and can run the Pods.</td></tr>
+  </table>
+  <p>That is the whole loop. The rest of this lesson looks inside each step: why Karpenter waits before it buys, what it simulates, and where each step can get stuck.</p>
+
+  <table>
+    <tr><th></th><th>Without Karpenter (fixed node group)</th><th>With Karpenter</th></tr>
+    <tr><td>Who picks the machine size?</td><td>You, once, when you create the node group</td><td>Karpenter, for each batch of Pending Pods</td></tr>
+    <tr><td>What happens at 20 replicas?</td><td>Pods wait until a person or the Cluster Autoscaler adds nodes of the fixed size</td><td>A NodeClaim sized for the batch, usually within a minute</td></tr>
+    <tr><td>What happens when you scale back to 2?</td><td>The extra nodes stay until something scales the group down</td><td>Consolidation removes or shrinks them (lesson 4)</td></tr>
+  </table>
+
+  <span class="eyebrow">Part 2 · Dive deep</span>
+
   <h2>Two controllers, one handshake</h2>
   <p>Karpenter does not replace the Kubernetes scheduler. The scheduler still decides where every Pod runs. Karpenter only acts on Pods the scheduler has already given up on: in its own words, it <q>only attempts to schedule pods that have a status condition <code>Unschedulable=True</code>, which the kube scheduler sets when it fails to schedule the pod to existing capacity.</q></p>
   <p>So the loop is a handshake between two controllers that never call each other:</p>
@@ -110,6 +215,15 @@ Status:
     Type: Ready         Status: True</code></pre>
   <p>A NodeClaim is Karpenter's request for one machine. It is owned by its NodePool, and it owns the Node. Deleting the NodeClaim or the Node cascades to the other, and Karpenter drains the node first because it puts a finalizer on both. That is lesson 5's subject.</p>
 
+  <h2>Troubleshooting checklist</h2>
+  <ul>
+    <li><strong>Pod Pending, no NodeClaim at all:</strong> does any NodePool allow this Pod (labels, taints, architecture, zone)? Is a NodePool limit reached? Does the controller log say <code>found provisionable pod(s)</code>?</li>
+    <li><strong>NodeClaim created but not <code>Launched</code>:</strong> the cloud refused. Look in the controller log for capacity, quota or permission errors.</li>
+    <li><strong><code>Launched</code> but not <code>Registered</code>:</strong> the instance booted but never joined. Check the node IAM role's cluster access, security groups and user data. Karpenter replaces it every 15 minutes until fixed.</li>
+    <li><strong><code>Registered</code> but not <code>Initialized</code>:</strong> a startup taint nobody removes, a CNI that is not ready, or a device plugin that never advertises its resources.</li>
+    <li><strong>Pods running, but nodes fill up and evict:</strong> check that every container has CPU and memory requests.</li>
+  </ul>
+
   <div class="hand">
     <h3>✍️ Do it by hand</h3>
     <p>A Deployment scales from 4 to 40 replicas. Each Pod requests <code>cpu: 500m</code>, <code>memory: 1Gi</code>. Existing nodes have room for 6 more Pods.</p>
@@ -127,10 +241,20 @@ Status:
     </details>
   </div>
 
+  <h2>Words from this lesson</h2>
+  <table>
+    <tr><th>Term</th><th>Meaning</th></tr>
+    <tr><td>Unschedulable</td><td>The condition kube-scheduler sets on a Pod it could not place on any existing node. Karpenter only acts on these Pods.</td></tr>
+    <tr><td>Batch window</td><td>The short wait (1 s idle, 10 s at most, by default) that lets Karpenter solve a burst of Pods together.</td></tr>
+    <tr><td>Scheduling simulation</td><td>Karpenter's own dry run of kube-scheduler's rules, used to decide what machines to buy.</td></tr>
+    <tr><td>NodeClaim</td><td>Karpenter's record of one machine it asked for. Conditions: <code>Launched</code>, <code>Registered</code>, <code>Initialized</code>, <code>Ready</code>.</td></tr>
+    <tr><td>In-flight capacity</td><td>NodeClaims launched but not yet Ready. Karpenter counts them so it does not buy twice.</td></tr>
+  </table>
+
   <h2>Where this goes next</h2>
   <p>Step 1 said Karpenter checks every Pod against every NodePool. Lesson 2 is how you write those NodePools: what they constrain, what they leave open, and why being too precise makes everything worse.</p>
 
-  <h2 id="references">Sources</h2>
+  <h2 id="references">Official references</h2>
   <ul>
     <li><a href="https://karpenter.sh/docs/concepts/">Karpenter concepts</a>: unschedulable Pods and the role of NodePools</li>
     <li><a href="https://karpenter.sh/docs/concepts/nodeclaims/">NodeClaims</a>: the creation steps, the insufficient capacity path and the 15 minute registration timeout</li>
@@ -147,7 +271,8 @@ Status:
  {"q":"What does a shorter batch idle duration trade?","options":["Lower cost for slower scale-up","A slightly faster launch for smaller nodes","Fewer API calls for more Pending time","Nothing; it only changes logging"],"answer":1,"why":"A shorter window closes batches sooner, so the first Pod waits less, but each batch holds fewer Pods and the nodes bought for it are smaller."},
  {"q":"A NodeClaim is Launched but never Registered. Where is the problem most likely?","options":["The NodePool requirements","Node bootstrap: networking, user data, AMI or node IAM role","kube-scheduler configuration","A PodDisruptionBudget"],"answer":1,"why":"Launched means the cloud created the instance. Not Registered means the kubelet never joined. After 15 minutes Karpenter deletes the instance and tries again."},
  {"q":"Why does Karpenter not buy a second node for the same Pods while the first is still booting?","options":["It waits 15 minutes between launches","Its simulation counts in-flight NodeClaims as capacity","kube-scheduler tells it the node is coming","It cannot; that is a known bug"],"answer":1,"why":"Karpenter tracks the NodeClaims it has launched, including ones not yet Ready, and schedules Pods onto them in its simulation."},
- {"q":"Pods without resource requests run on Karpenter nodes. What is the risk?","options":["Karpenter refuses to schedule them","The simulation treats them as free, packs too many on a node, and they get OOM-killed or evicted","They always get the largest instance type","Nothing, Karpenter measures real usage"],"answer":1,"why":"Requests are the only size information Karpenter has. It does not measure live usage when it chooses a machine."}
+ {"q":"Pods without resource requests run on Karpenter nodes. What is the risk?","options":["Karpenter refuses to schedule them","The simulation treats them as free, packs too many on a node, and they get OOM-killed or evicted","They always get the largest instance type","Nothing, Karpenter measures real usage"],"answer":1,"why":"Requests are the only size information Karpenter has. It does not measure live usage when it chooses a machine."},
+ {"q": "hello-api is scaled from 2 to 20 replicas. Why does Karpenter usually create one or two NodeClaims rather than eighteen?", "options": ["It only ever launches one node per minute", "The new Pods arrive within the batch window, so it sizes machines for the whole batch", "kube-scheduler groups the Pods for it", "NodePools limit it to two nodes"], "answer": 1, "why": "The ReplicaSet creates the Pods within a second or two, inside the batch window, so Karpenter packs them together onto a few larger machines."}
 ]
 </script>
 <script src="lessons.js"></script>

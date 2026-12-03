@@ -18,6 +18,53 @@
     Recognise fifteen common Karpenter failure modes from their symptoms, name the cause and the fix for each, and run a first-ten-minutes triage on a "Pods stuck Pending" or "nodes won't go away" page.
   </div>
 
+  <span class="eyebrow">Part 1 · Start simple</span>
+  <h2>The mental model</h2>
+  <p>When something goes wrong, place it on the path from lesson 1 before you guess at a cause:</p>
+  <table>
+    <tr><th>Where it is stuck</th><th>What you see</th><th>Usual cause</th></tr>
+    <tr><td>Before a NodeClaim exists</td><td>Pods Pending, no new NodeClaim</td><td>No NodePool fits the Pod, or a limit is reached</td></tr>
+    <tr><td>NodeClaim not <code>Launched</code></td><td>Cloud errors in the controller log</td><td>Capacity, quota or IAM</td></tr>
+    <tr><td><code>Launched</code>, not <code>Registered</code></td><td>NodeClaims replaced every 15 minutes</td><td>Node cannot join: role, security group, user data</td></tr>
+    <tr><td><code>Registered</code>, not <code>Initialized</code></td><td>Node exists but stays unusable</td><td>A startup taint, CNI or device plugin</td></tr>
+    <tr><td>After the Pod runs</td><td>Wrong zone, evictions, nodes that never leave</td><td>Workload settings: spread, requests, PDBs</td></tr>
+  </table>
+  <p>Most fixes turn out to be in the workload or the NodePool, not in Karpenter itself.</p>
+
+  <h2>Our example: <code>hello-api</code> has a bad week</h2>
+
+  <h3>Stage A: Monday, replicas Pending at peak</h3>
+  <p>The HPA scales <code>hello-api</code> to 60 replicas. Forty run. Twenty stay Pending, and no new NodeClaim appears. (Trimmed, illustrative output.)</p>
+  <pre><code>$ kubectl get nodeclaims             # nothing new
+$ kubectl describe nodepool default | grep -A3 -E 'Limits|Resources'
+  Limits:
+    Cpu:  40
+  Resources:
+    Cpu:  40</code></pre>
+  <p><strong>What happened:</strong> someone set <code>limits.cpu: "40"</code> while testing. The pool is full, so Karpenter is not allowed to buy more. <strong>Fix:</strong> first check the demand is real (a crash-looping app that keeps scaling up looks the same), then raise the limit. The limit did its job; it was just set for a smaller service.</p>
+
+  <h3>Stage B: Wednesday, nodes that come and go</h3>
+  <p>New NodeClaims appear, stay <code>Launched</code> but never <code>Registered</code>, and are replaced about every 15 minutes. The <code>hello-api</code> Pods stay Pending.</p>
+  <pre><code>$ kubectl get nodeclaims
+NAME            TYPE        CAPACITY   ZONE         NODE   READY     AGE
+default-p2x9c   c7g.large   spot       eu-west-2c          Unknown   14m</code></pre>
+  <p><strong>What happened:</strong> a network change moved the <code>karpenter.sh/discovery: demo</code> tag from the node security group to a new group that does not allow traffic to and from the API server. The EC2NodeClass selects groups by that tag, so new nodes get the wrong one. The instance boots and its kubelet cannot join. <strong>Fix:</strong> put the tag back on the right group, then watch the next NodeClaim reach <code>Registered</code>.</p>
+
+  <h3>Stage C: Friday, every replica in one zone</h3>
+  <p>To survive a zone outage, the team adds a zone spread to <code>hello-api</code> with <code>whenUnsatisfiable: ScheduleAnyway</code>. After the next scale-up, every new replica is in <code>eu-west-2a</code>.</p>
+  <p><strong>What happened:</strong> Karpenter launched a node per zone. The first one to become Ready had room for everything, and a <em>preferred</em> spread let kube-scheduler use it. The other nodes arrived empty and were consolidated. <strong>Fix:</strong> make the spread required and tell the scheduler how many zones to expect:</p>
+  <pre><code>      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          minDomains: 3
+          labelSelector:
+            matchLabels:
+              app: hello-api</code></pre>
+  <p>Three incidents, three places on the path, and none of the fixes changed Karpenter. Part 2 is the general triage routine and the fifteen failure modes seen most often in real fleets.</p>
+
+  <span class="eyebrow">Part 2 · Dive deep</span>
+
   <h2>The first ten minutes</h2>
   <p>Whatever the page says, the same five commands narrow it down:</p>
   <pre><code># 1. What does the Pod say? Look for FailedScheduling and Nominated events.
@@ -93,6 +140,16 @@ kubectl logs -n kube-system -l app.kubernetes.io/name=karpenter --since=30m</cod
     <p>Most of these are cheaper to prevent with admission policy than to debug. Platform teams commonly enforce: every container has CPU and memory requests; PDBs must allow at least one disruption unless an exception label is present; <code>do-not-disrupt</code> must use a duration, not <code>"true"</code>, outside an allow-listed namespace; only the platform can create NodePools; workloads may only select NodePools through an approved label. The <a href="../production/04-policy-and-tenancy.html">policy and tenancy module</a> of the production handbook covers the tools.</p>
   </div>
 
+  <h2>Troubleshooting checklist</h2>
+  <ul>
+    <li><strong>Start with the Pod:</strong> its events say whether kube-scheduler failed and whether Karpenter nominated a NodeClaim.</li>
+    <li><strong>Then the NodeClaim:</strong> which condition is missing tells you which step failed.</li>
+    <li><strong>Then the NodePool:</strong> Ready, near its limit, and does it match the Pod at all?</li>
+    <li><strong>Then the node:</strong> <code>Unconsolidatable</code> and <code>DisruptionBlocked</code> events explain nodes that will not leave.</li>
+    <li><strong>Then the controller log</strong>, filtered to the last 30 minutes, for the timeline.</li>
+    <li><strong>Before you change Karpenter</strong>, check the workload: requests, PDBs, spread constraints, annotations.</li>
+  </ul>
+
   <div class="hand">
     <h3>✍️ Do it by hand</h3>
     <p>For each report, give the most likely number from the table and your first command.</p>
@@ -110,10 +167,21 @@ kubectl logs -n kube-system -l app.kubernetes.io/name=karpenter --since=30m</cod
     </details>
   </div>
 
+  <h2>Words from this lesson</h2>
+  <table>
+    <tr><th>Term</th><th>Meaning</th></tr>
+    <tr><td>Startup-taint loop</td><td>Nodes launched, never usable, then removed, because a boot-time taint was not declared in <code>startupTaints</code>.</td></tr>
+    <tr><td>Zonal volume trap</td><td>A Pod pinned to its volume's zone, where its NodePool can no longer get capacity.</td></tr>
+    <tr><td><code>minDomains</code></td><td>A topology spread setting that makes the scheduler count missing zones as empty, so it actually spreads.</td></tr>
+    <tr><td>IP exhaustion</td><td>Pods stuck in <code>ContainerCreating</code> because the node or subnet has no Pod IPs left (AWS VPC CNI).</td></tr>
+    <tr><td><code>WaitForFirstConsumer</code></td><td>A StorageClass setting that creates a volume in the zone where its Pod actually lands.</td></tr>
+    <tr><td>Runaway scale-up</td><td>A workload that keeps creating Pods (failing HPA, Job loop) and keeps buying nodes until a limit stops it.</td></tr>
+  </table>
+
   <h2>Where this goes next</h2>
   <p>Lesson 8 steps back from incidents to design: how to lay out NodePools for a whole organisation, and how the same model looks on EKS Auto Mode, AKS and other providers.</p>
 
-  <h2 id="references">Sources</h2>
+  <h2 id="references">Official references</h2>
   <ul>
     <li><a href="https://karpenter.sh/docs/troubleshooting/">Troubleshooting</a>: requests, IP allocation, topology spread, nodes not deprovisioned</li>
     <li><a href="https://karpenter.sh/docs/faq/">FAQ</a>: startup taints, DaemonSets, minDomains, Node Termination Handler</li>
@@ -130,7 +198,8 @@ kubectl logs -n kube-system -l app.kubernetes.io/name=karpenter --since=30m</cod
  {"q":"A StatefulSet Pod is Pending after its spot node was reclaimed; other Pods are fine. Most likely cause?","options":["The scheduler is down","Its volume is pinned to a zone where no allowed offering is currently available","The NodePool weight is too low","The batch window is too short"],"answer":1,"why":"Karpenter correctly constrains the Pod to the volume's zone; if spot is exhausted there and on-demand is not allowed, nothing can be launched."},
  {"q":"What stops a runaway workload from provisioning machines without end?","options":["consolidateAfter","NodePool limits (and HPA maxReplicas)","Disruption budgets","Startup taints"],"answer":1,"why":"Limits are the guard rail on provisioning. Budgets only limit disruption."},
  {"q":"A new DaemonSet cannot fit on existing nodes and Karpenter does not add capacity. Why?","options":["Karpenter ignores DaemonSets entirely","A node bought only for a DaemonSet Pod would add cost and run nothing else, so Karpenter does not do it","DaemonSets need weight","It is a bug"],"answer":1,"why":"Use a high PriorityClass with preemption so DaemonSet Pods displace ordinary Pods, which then trigger normal provisioning."},
- {"q":"Replicas pile into one zone despite a zonal spread. What fixes it?","options":["A preferred spread","A required spread (DoNotSchedule) with minDomains","More NodePools","Disabling Karpenter"],"answer":1,"why":"minDomains makes kube-scheduler count missing zones as empty, so it will not stack Pods onto the first node that becomes ready."}
+ {"q":"Replicas pile into one zone despite a zonal spread. What fixes it?","options":["A preferred spread","A required spread (DoNotSchedule) with minDomains","More NodePools","Disabling Karpenter"],"answer":1,"why":"minDomains makes kube-scheduler count missing zones as empty, so it will not stack Pods onto the first node that becomes ready."},
+ {"q": "hello-api NodeClaims stay Launched, never Registered, and are replaced every 15 minutes. Where is the problem?", "options": ["The NodePool limit", "Node bootstrap: security groups, node role access or user data", "The Deployment's replicas", "The batch window"], "answer": 1, "why": "Launched means the instance exists. Not Registered means its kubelet never joined, which is a networking, identity or bootstrap problem."}
 ]
 </script>
 <script src="lessons.js"></script>

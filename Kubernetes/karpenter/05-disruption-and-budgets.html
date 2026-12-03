@@ -18,6 +18,72 @@
     Separate graceful from forceful disruption, explain what makes a node drift, configure expiry and <code>terminationGracePeriod</code> together, set up interruption handling, write disruption budgets with reasons and schedules, and predict how PDBs and <code>karpenter.sh/do-not-disrupt</code> interact with all of them.
   </div>
 
+  <span class="eyebrow">Part 1 · Start simple</span>
+  <h2>The mental model</h2>
+  <p>Consolidation is only one reason Karpenter takes a node away. Every reason falls into one of two kinds:</p>
+  <ul>
+    <li><strong>Graceful</strong>: Karpenter chooses to replace a node (it is cheaper elsewhere, or it is out of date). It starts the replacement first, and it obeys your budgets.</li>
+    <li><strong>Forceful</strong>: the node must go now (it reached its maximum age, the cloud is reclaiming it, or someone deleted it). It drains straight away and does not wait for budgets.</li>
+  </ul>
+  <p>Either way, the Pods leave through the same door: a drain that respects each Pod's PodDisruptionBudget. Four levers control the pace:</p>
+  <table>
+    <tr><th>Lever</th><th>Who sets it</th><th>What it controls</th></tr>
+    <tr><td>NodePool disruption budget</td><td>Platform team</td><td>How many nodes may be voluntarily disrupted at once</td></tr>
+    <tr><td>PodDisruptionBudget</td><td>App team</td><td>How fast one app's Pods may leave a draining node</td></tr>
+    <tr><td><code>terminationGracePeriod</code></td><td>Platform team</td><td>The longest a drain may take before Pods are force-deleted</td></tr>
+    <tr><td><code>karpenter.sh/do-not-disrupt</code></td><td>App team</td><td>"Do not move this Pod voluntarily" (for a while, or forever)</td></tr>
+  </table>
+
+  <h2>Our example: a new AMI reaches <code>hello-api</code>'s nodes</h2>
+  <p><code>hello-api</code> now runs on four nodes in the <code>default</code> NodePool, which has no budgets of its own, so it uses the default of <code>nodes: 10%</code>.</p>
+
+  <h3>Stage A: the AMI changes, and every node drifts</h3>
+  <p>The EC2NodeClass uses <code>alias: al2023@latest</code>. AWS publishes a new image. Without anyone editing YAML, the alias now resolves to a different AMI, and all four nodes no longer match their NodeClass. They have <strong>drifted</strong>.</p>
+  <p><strong>What happens:</strong></p>
+  <ol>
+    <li>The disruption controller sees four drifted nodes and checks the budget: 10% of 4 is 0.4, which rounds up to <strong>1 node at a time</strong>.</li>
+    <li>It taints one node <code>karpenter.sh/disrupted:NoSchedule</code> and launches a replacement on the new AMI.</li>
+    <li>Once the replacement is Ready, it deletes the old node. The termination controller evicts its <code>hello-api</code> Pods, which kube-scheduler places on the new node.</li>
+    <li>When that node is gone, the next drifted node starts. Four nodes, one at a time, until the pool is all on the new image.</li>
+  </ol>
+
+  <h3>Stage B: make the rollout safe for the app</h3>
+  <p>Give <code>hello-api</code> a PDB that allows one Pod to move at a time (lesson 4), and give the NodePool an explicit, slow budget for drift:</p>
+  <pre><code>apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: hello-api
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: hello-api
+---
+# in the default NodePool
+spec:
+  disruption:
+    budgets:
+      - nodes: "10%"
+      - nodes: "1"
+        reasons: ["Drifted"]     # image and config rollouts: one node at a time</code></pre>
+  <p>Now an AMI rollout is slow and boring on purpose. To stop it in the middle, set the <code>Drifted</code> budget to <code>"0"</code>.</p>
+
+  <h3>Stage C: a node turns thirty days old</h3>
+  <p>The starter NodePool has <code>expireAfter: 720h</code>. On day 30 a <code>hello-api</code> node expires. Expiration is <strong>forceful</strong>:</p>
+  <ol>
+    <li>The node starts draining at once. Budgets are not consulted and no replacement is started first.</li>
+    <li>The evicted <code>hello-api</code> Pods go Pending, and normal provisioning (lesson 1) buys a node for them.</li>
+    <li>The PDB still limits how fast the Pods leave. If a PDB allowed nothing, the drain could wait forever.</li>
+  </ol>
+  <p>So set a deadline on every NodePool:</p>
+  <pre><code>spec:
+  template:
+    spec:
+      expireAfter: 720h
+      terminationGracePeriod: 24h    # a drain may take at most a day</code></pre>
+
+  <span class="eyebrow">Part 2 · Dive deep</span>
+
   <h2>Two controllers</h2>
   <p>The <strong>disruption controller</strong> decides <em>which</em> node to remove. It runs one method at a time, drift first and then consolidation, and for each candidate checks the NodePool's budget, simulates where the Pods would go, taints the node <code>karpenter.sh/disrupted:NoSchedule</code>, launches and waits for any replacement, and only then deletes the node.</p>
   <p>The <strong>termination controller</strong> handles <em>how</em> any node is removed, whoever asked. Karpenter puts a finalizer on every node it creates, so a delete, from consolidation or from <code>kubectl delete node</code>, becomes a graceful shutdown: taint, evict Pods through the Eviction API so PDBs are respected, wait for volume attachments to be cleaned up, terminate the instance, then remove the finalizer. The docs note that without this finalizer, deleting a node object leaves the instance running in EC2 with nothing in the cluster pointing at it.</p>
@@ -115,6 +181,16 @@
     <p>A common production pattern: a small always-on budget (for example 10%), a separate <code>Drifted</code> budget of one or two nodes so AMI and control-plane upgrades roll slowly and can be stopped, a business-hours <code>Underutilized</code> freeze for latency-sensitive pools, <code>expireAfter</code> between 7 and 30 days, and a <code>terminationGracePeriod</code> of a few hours so no node lives forever. Batch and ML pools often use <code>WhenEmpty</code> and duration-based <code>do-not-disrupt</code> on jobs instead. Write these down per NodePool, review them like code, and alert on nodes that have been draining for longer than expected.</p>
   </div>
 
+  <h2>Troubleshooting checklist</h2>
+  <ul>
+    <li><strong>Many nodes are being replaced and nobody deployed:</strong> drift. Did an AMI alias resolve to a new image, or did a NodeClass selector change? Pause with a <code>Drifted</code> budget of <code>"0"</code>.</li>
+    <li><strong>One node never gets the new AMI:</strong> a PDB that allows no disruption, or a <code>do-not-disrupt</code> Pod, and no <code>terminationGracePeriod</code>.</li>
+    <li><strong>A node has been draining for hours:</strong> find the Pod that refuses eviction (<code>kubectl get pods -o wide</code> on that node, then its PDB). Set <code>terminationGracePeriod</code> so there is a deadline.</li>
+    <li><strong>Budgets seem ignored:</strong> expiration, interruption and manual deletes do not use budgets. Check which method is acting.</li>
+    <li><strong>A scheduled budget did not apply:</strong> schedules are cron in UTC, and <code>schedule</code> needs <code>duration</code>.</li>
+    <li><strong>Spot nodes vanish with no replacement started early:</strong> interruption handling is not set up. Check the SQS queue, EventBridge rules and the interruption queue setting.</li>
+  </ul>
+
   <div class="hand">
     <h3>✍️ Do it by hand</h3>
     <p>NodePool <code>web</code> has 40 nodes and the budgets shown above. It is 10:00 UTC on a Tuesday. A new pinned AMI is merged.</p>
@@ -132,10 +208,23 @@
     </details>
   </div>
 
+  <h2>Words from this lesson</h2>
+  <table>
+    <tr><th>Term</th><th>Meaning</th></tr>
+    <tr><td>Disruption controller</td><td>Decides which node to remove voluntarily (drift, then consolidation), within budgets.</td></tr>
+    <tr><td>Termination controller</td><td>Removes any node gracefully, whoever asked: taint, evict through the Eviction API, terminate the instance.</td></tr>
+    <tr><td>Drift</td><td>A node no longer matches its NodePool or NodeClass, for example after an AMI change. Replaced gracefully.</td></tr>
+    <tr><td><code>expireAfter</code></td><td>Maximum node lifetime. Expiry is forceful and ignores budgets.</td></tr>
+    <tr><td><code>terminationGracePeriod</code></td><td>Maximum time a node may spend draining before remaining Pods are force-deleted.</td></tr>
+    <tr><td>Disruption budget</td><td>A NodePool cap on how many nodes may be voluntarily disrupted at once, optionally per reason and on a schedule.</td></tr>
+    <tr><td>PodDisruptionBudget</td><td>A Kubernetes object that limits how many of an app's Pods may be evicted at once.</td></tr>
+    <tr><td>Interruption handling</td><td>Karpenter reacting to spot reclaim warnings and maintenance events from an SQS queue.</td></tr>
+  </table>
+
   <h2>Where this goes next</h2>
   <p>Lessons 1 to 5 are the machine. Lesson 6 is what operating it looks like week to week: rolling AMIs, upgrading Kubernetes and Karpenter itself, and knowing from metrics that it is healthy.</p>
 
-  <h2 id="references">Sources</h2>
+  <h2 id="references">Official references</h2>
   <ul>
     <li><a href="https://karpenter.sh/docs/concepts/disruption/">Disruption</a>: controllers, drift fields, expiration, interruption, node auto repair, budgets, terminationGracePeriod, pod and node controls</li>
     <li><a href="https://karpenter.sh/docs/concepts/nodepools/">NodePools</a>: expireAfter and terminationGracePeriod fields</li>
@@ -152,7 +241,8 @@
  {"q":"A NodePool has 19 nodes and a single budget of 20%. None are deleting or NotReady. How many may be disrupted at once?","options":["3","4","5","19"],"answer":1,"why":"19 × 0.2 = 3.8, and percentages round up, so 4."},
  {"q":"Which change does NOT drift existing nodes?","options":["A new AMI matched by amiSelectorTerms","A change to securityGroupSelectorTerms","Raising the NodePool's limits.cpu","Changing the NodePool's requirements to exclude the node's instance type"],"answer":2,"why":"limits, weight and disruption settings are behavioural fields and are not considered for drift."},
  {"q":"Why pair expireAfter with terminationGracePeriod?","options":["expireAfter is ignored without it","So a PDB or do-not-disrupt Pod cannot keep an expired, half-drained node alive forever","It makes expiration respect budgets","It is required by the API"],"answer":1,"why":"terminationGracePeriod bounds the drain, so the hard maximum lifetime is the sum of the two."},
- {"q":"What does karpenter.sh/do-not-disrupt on a Pod NOT protect against?","options":["Consolidation","Drift without terminationGracePeriod","Spot interruption and expiration","Being chosen for voluntary disruption"],"answer":2,"why":"Forceful methods still remove the node. The annotation only keeps the node out of voluntary disruption and delays its drain."}
+ {"q":"What does karpenter.sh/do-not-disrupt on a Pod NOT protect against?","options":["Consolidation","Drift without terminationGracePeriod","Spot interruption and expiration","Being chosen for voluntary disruption"],"answer":2,"why":"Forceful methods still remove the node. The annotation only keeps the node out of voluntary disruption and delays its drain."},
+ {"q": "hello-api's NodePool has 4 nodes and the default budget of 10%. A new AMI drifts all of them. How many are replaced at once?", "options": ["0", "1", "4", "It depends on the PDB only"], "answer": 1, "why": "10% of 4 is 0.4, and percentages round up, so one node at a time."}
 ]
 </script>
 <script src="lessons.js"></script>
